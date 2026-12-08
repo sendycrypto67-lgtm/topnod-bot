@@ -4,7 +4,7 @@ Bot Telegram @topnodreff_bot — Open Jasa Reff Topnod.
 
 - 1 order = 1 kode referral milik pembeli, Rp1.000/reff.
 - Pilihan jumlah: 10 reff = Rp10.000, 30 reff = Rp30.000.
-- Sendy mendaftarkan akun pakai kode itu, progres per 5
+- Admin mendaftarkan akun pakai kode itu, progres per 5
   (10 reff: 5/10, 10/10; 30 reff: 5/30 ... 30/30).
 - Stok 5 order/hari (WIB), 1 kode referral = 1 order/hari.
   Order 30 reff tetap makan 1 slot.
