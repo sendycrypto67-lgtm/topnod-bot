@@ -3,7 +3,7 @@
 """Bot Telegram @topnodreff_bot — Open Jasa Reff TopNod.
 
 Satu order = 1 kode referral milik pembeli, Rp10.000, Sendy
-mendaftarkan 10 akun pakai kode itu. Stok 5 order/hari (WIB).
+mendaftarkan akun pakai kode itu (10 atau 30 reff). Stok 5 order/hari (WIB).
 Satu order dikerjakan sampai selesai, baru lanjut berikutnya;
 pembeli masuk antrean tanpa bayar, baru bayar saat gilirannya tiba.
 Bayar QRIS Otomatis Karuhun (ShopeePay). Stdlib saja, tanpa
@@ -27,11 +27,12 @@ ORDERS_FILE = os.path.join(BASE_DIR, "orders.json")
 OFFSET_FILE = os.path.join(BASE_DIR, "offset.json")
 HEARTBEAT_FILE = os.path.join(BASE_DIR, "heartbeat.json")
 USERS_FILE = os.path.join(BASE_DIR, "users.json")
+PAUSED_FILE = os.path.join(BASE_DIR, "paused.json")
 PID_FILE = os.path.join(BASE_DIR, "topnod_bot.pid")
 
-PRICE = 10000
+PRICE_PER_REF = 1000
+QUANTITY_CHOICES = (10, 30)
 DAILY_SLOTS = 5
-REFERRALS_PER_ORDER = 10
 ADMIN_CHAT_ID = 581445854
 KARUHUN_BASE = "https://kqris.web.id"
 KARUHUN_PROVIDER = "shopee:shopee-1"
@@ -157,6 +158,14 @@ def load_users():
 
 def save_users(users):
     _save_json(USERS_FILE, users)
+
+def is_paused():
+    data = _load_json_with_backup(PAUSED_FILE, {})
+    return bool((data or {}).get("paused"))
+
+def set_paused(value):
+    _save_json(PAUSED_FILE, {"paused": bool(value), "at": int(time.time())})
+    return bool(value)
 
 def get_offset():
     return int((_load_json(OFFSET_FILE, {}) or {}).get("offset") or 0)
@@ -314,7 +323,7 @@ def karuhun_request(method, path, body=None, timeout=30, extra_headers=None):
     return {"ok": True, "json": payload}
 
 def karuhun_create_transaction(order):
-    body = {"amount": PRICE, "provider": KARUHUN_PROVIDER,
+    body = {"amount": int(order.get("price") or PRICE_PER_REF * 10), "provider": KARUHUN_PROVIDER,
             "description": "Order %s" % order.get("order_id")}
     regen_n = int(order.get("karuhun_regen_count") or 0)
     idem = "%s-regen-%s" % (order.get("order_id"), regen_n) if regen_n > 0 else order.get("order_id")
@@ -452,13 +461,21 @@ def queue_text(order, orders=None):
         return "Sedang dikerjakan."
     return "Sedang mengerjakan orderan lain, antrean #%d." % pos
 
-def create_order(chat_id, user_id, referral_code, orders=None):
+def create_order(chat_id, user_id, referral_code, quantity=10, orders=None):
     """Buat order baru. Balik (order, error). error None kalau sukses."""
     code = (referral_code or "").strip()
     if not code:
         return None, "Kode referral tidak boleh kosong. Kirim kode referral TopNod kamu."
     if len(code) > 100:
         return None, "Kode referral terlalu panjang."
+    try:
+        quantity = int(quantity)
+    except Exception:
+        quantity = 10
+    if quantity not in QUANTITY_CHOICES:
+        return None, "Pilih jumlah 10 atau 30 reff."
+    if is_paused():
+        return None, "Layanan sedang jeda/istirahat. Coba lagi nanti, ya."
     orders = load_orders() if orders is None else orders
     if slots_remaining(orders) <= 0:
         return None, "Slot hari ini sudah habis (5 order/hari). Coba lagi besok, ya."
@@ -468,7 +485,8 @@ def create_order(chat_id, user_id, referral_code, orders=None):
             return None, "Kode referral ini sudah dipakai order hari ini. 1 kode referral = 1 order per hari."
     now = int(time.time())
     order = {"order_id": next_order_id(orders), "buyer_chat_id": chat_id,
-             "buyer_id": user_id, "referral_code": code, "price": PRICE,
+             "buyer_id": user_id, "referral_code": code,
+             "quantity": quantity, "price": quantity * PRICE_PER_REF,
              "status": "queued", "progress": 0, "started": False,
              "created_at": now, "karuhun_regen_count": 0}
     orders.append(order)
@@ -486,6 +504,8 @@ def active_order(orders=None):
 
 def issue_qris(order):
     """Buat QRIS Karuhun untuk order yang gilirannya tiba. Balik True kalau QRIS terkirim."""
+    if is_paused():
+        return False
     now0 = int(time.time())
     order["karuhun_last_try_at"] = now0
     res = karuhun_create_transaction(order)
@@ -509,19 +529,22 @@ def issue_qris(order):
                 pass
     now = int(time.time())
     order["karuhun_token"] = token
-    order["karuhun_amount"] = amount or PRICE
+    order["karuhun_amount"] = amount or int(order.get("price") or PRICE_PER_REF * 10)
     order["karuhun_created_at"] = now
     order["karuhun_expired_at"] = now + KARUHUN_QRIS_TTL
     order["status"] = "awaiting_karuhun"
     save_one_order(order)
+    qty = int(order.get("quantity") or 10)
     caption = ("💳 Giliran kamu tiba, silakan bayar\n\n"
                "Order: %s\n"
                "Kode referral: %s\n"
+               "Jumlah: %d reff\n"
                "Total bayar: Rp%s\n\n"
                "Scan QRIS di bawah ini. QRIS berlaku 15 menit.\n"
                "Bayar dengan nominal yang TEPAT (termasuk kode uniknya).\n"
                "Setelah bayar, bot mengecek otomatis." % (
                    order.get("order_id"), html.escape(order.get("referral_code") or ""),
+                   qty,
                    "{:,}".format(order["karuhun_amount"]).replace(",", ".")))
     path = karuhun_qr_image_local(qr_str, order.get("order_id"))
     if path:
@@ -532,7 +555,10 @@ def issue_qris(order):
     return True
 
 def advance_queue():
-    """Kalau tidak ada order aktif, majukan order antrean paling depan ke QRIS."""
+    """Kalau tidak ada order aktif, majukan order antrean paling depan ke QRIS.
+    Saat jeda aktif, tidak ada QRIS baru yang diterbitkan."""
+    if is_paused():
+        return None
     orders = load_orders()
     if active_order(orders):
         return None
@@ -552,7 +578,11 @@ def advance_queue():
 def karuhun_poll_once():
     """Satu putaran cek bayar order awaiting_karuhun. Cek bayar DULU,
     baru kedaluwarsa; kalau cek tidak bisa dibaca (unknown), jangan
-    kedaluwarsakan."""
+    kedaluwarsakan. Saat jeda aktif, poll dijeda juga: tidak ada
+    pembayaran baru yang diproses dan tidak ada yang kedaluwarsa —
+    semua lanjut lagi begitu jeda dibuka."""
+    if is_paused():
+        return
     orders = load_orders()
     now = int(time.time())
     for o in list(orders):
@@ -574,10 +604,10 @@ def karuhun_poll_once():
                 save_one_order(o)
                 send_message(o["buyer_chat_id"],
                              "✅ Pembayaran order %s terdeteksi (Rp%s). Pengerjaan segera dimulai, estimasi 1-2 jam." % (
-                                 o["order_id"], "{:,}".format(paid_amt or PRICE).replace(",", ".")))
+                                 o["order_id"], "{:,}".format(paid_amt or o.get("price") or 10000).replace(",", ".")))
                 send_message(ADMIN_CHAT_ID,
                              "💰 Order %s sudah dibayar (Rp%s). Kode referral: %s. Tekan ▶️ Mulai kerjakan kalau sudah mulai." % (
-                                 o["order_id"], "{:,}".format(paid_amt or PRICE).replace(",", "."),
+                                 o["order_id"], "{:,}".format(paid_amt or o.get("price") or 10000).replace(",", "."),
                                  o.get("referral_code") or "-"))
                 log("karuhun poll %s terbayar" % o["order_id"])
                 continue
@@ -607,16 +637,20 @@ def karuhun_reconcile_once():
 
 # ---------------------------------------------------------------- teks
 def start_text():
+    paused_note = ("\n⏸ Layanan sedang JEDA/istirahat. Order baru belum bisa dibuat, "
+                   "coba lagi nanti, ya.\n" if is_paused() else "")
     return ("🎡 Open Jasa Reff Topnod\n\n"
             "%s\n\n"
-            "💰 Harga: Rp10.000/order\n"
+            "💰 Harga: Rp1.000/reff\n"
+            "   • 10 reff = Rp10.000\n"
+            "   • 30 reff = Rp30.000\n"
             "🎟️ Sisa slot hari ini: %d dari 5\n"
             "⏱️ Estimasi pengerjaan: 1-2 jam\n"
             "   (estimasi saja, bukan janji pasti; kalau ada antrean, "
-            "waktu tunggu antrean belum termasuk)\n\n"
-            "1 order = 1 kode referral kamu. Sendy daftarkan 10 akun "
-            "pakai kode itu, progres dilaporkan 5/10 lalu 10/10." % (
-                PRODUCT_NAME, slots_remaining()))
+            "waktu tunggu antrean belum termasuk)%s\n\n"
+            "1 order = 1 kode referral kamu. Sendy daftarkan akun "
+            "pakai kode itu, progres dilaporkan per 5." % (
+                PRODUCT_NAME, slots_remaining(), paused_note))
 
 def start_keyboard():
     return url_keyboard([
@@ -627,14 +661,14 @@ def start_keyboard():
 def info_text():
     return ("ℹ️ Info — Open Jasa Reff Topnod\n\n"
             "%s\n\n"
-            "💰 Rp10.000/order, 1 order = 1 kode referral.\n"
+            "💰 Rp1.000/reff: 10 reff = Rp10.000, 30 reff = Rp30.000.\n"
             "🎟️ Stok 5 order/hari, 1 kode referral = 1 order/hari, reset besok.\n"
             "⏱️ Estimasi pengerjaan 1-2 jam (estimasi saja, bukan janji pasti).\n"
             "📋 Antrean: satu order dikerjakan sampai selesai, baru lanjut "
             "berikutnya. Kalau ada order lain sedang dikerjakan, kamu masuk "
             "antrean tanpa bayar dulu, baru bayar saat giliranmu tiba.\n"
             "💳 Bayar pakai QRIS otomatis (ShopeePay).\n\n"
-            "Cara order: tekan 🛒 Order, lalu kirim kode referral TopNod kamu." % PRODUCT_NAME)
+            "Cara order: tekan 🛒 Order, pilih jumlah, lalu kirim kode referral TopNod kamu." % PRODUCT_NAME)
 
 def my_orders_text(chat_id):
     mine = [o for o in load_orders() if o.get("buyer_chat_id") == chat_id]
@@ -647,14 +681,15 @@ def my_orders_text(chat_id):
               "expired_karuhun": "⏰ Kedaluwarsa", "refunded": "↩️ Dibatalkan/refund",
               "cancelled": "❌ Batal"}
     for o in mine[:10]:
-        lines.append("%s — %s — %s/10 — %s" % (
+        lines.append("%s — %s — %s/%s — %s" % (
             o.get("order_id"), labels.get(o.get("status"), o.get("status")),
-            o.get("progress") or 0, html.escape(o.get("referral_code") or "")))
+            o.get("progress") or 0, o.get("quantity") or 10, html.escape(o.get("referral_code") or "")))
     return "\n".join(lines)
 
 def admin_text():
     orders = orders_today()
     lines = ["🛠 Panel Admin — TopNod\n",
+             "Layanan: %s\n" % ("⏸ JEDA/istirahat" if is_paused() else "✅ Buka"),
              "Sisa slot hari ini: %d dari 5\n" % slots_remaining(orders)]
     act = [o for o in orders if o.get("status") in ACTIVE_STATUSES]
     act.sort(key=lambda o: int(o.get("created_at") or 0))
@@ -663,9 +698,10 @@ def admin_text():
     for i, o in enumerate(act):
         pos = "▶️ sedang dikerjakan/dibayar" if i == 0 else "⏳ antrean #%d" % i
         lines.append("\n%s — %s — %s" % (o.get("order_id"), o.get("status"), pos))
-        lines.append("Kode: %s | Progres: %s/10 | Rp%s" % (
-            o.get("referral_code") or "-", o.get("progress") or 0,
-            "{:,}".format(o.get("karuhun_paid_amount") or o.get("price") or PRICE).replace(",", ".")))
+        lines.append("Kode: %s | %d reff | Progres: %s/%s | Rp%s" % (
+            o.get("referral_code") or "-", o.get("quantity") or 10,
+            o.get("progress") or 0, o.get("quantity") or 10,
+            "{:,}".format(o.get("karuhun_paid_amount") or o.get("price") or 10000).replace(",", ".")))
     done = [o for o in orders if o.get("status") == "done"]
     if done:
         lines.append("\n✅ Selesai hari ini: %d order" % len(done))
@@ -676,11 +712,18 @@ def admin_keyboard():
     act = [o for o in orders if o.get("status") in ACTIVE_STATUSES]
     act.sort(key=lambda o: int(o.get("created_at") or 0))
     rows = []
+    if is_paused():
+        rows.append([("▶️ Buka layanan", "unpause")])
+    else:
+        rows.append([("⏸ Jeda layanan", "pause")])
     for o in act:
         oid = o.get("order_id")
+        qty = int(o.get("quantity") or 10)
         rows.append([("▶️ Mulai %s" % oid, "mulai:%s" % oid)])
-        rows.append([("📈 Progres 5/10 %s" % oid, "prog5:%s" % oid),
-                     ("✅ Selesai %s" % oid, "done:%s" % oid)])
+        steps = list(range(5, qty, 5))
+        for i in range(0, len(steps), 2):
+            rows.append([("📈 Progres %d/%d" % (n, qty), "prog:%s:%d" % (oid, n)) for n in steps[i:i + 2]])
+        rows.append([("✅ Selesai (%d/%d) %s" % (qty, qty, oid), "done:%s" % oid)])
         rows.append([("↩️ Refund %s" % oid, "refund:%s" % oid)])
     rows.append([("🔄 Refresh", "admin")])
     return url_keyboard(rows)
@@ -701,21 +744,38 @@ def handle_admin(chat_id):
         return
     send_message(chat_id, admin_text(), reply_markup=admin_keyboard())
 
-def ask_referral(chat_id):
-    users = load_users()
-    users[str(chat_id)] = {"awaiting_code": True}
-    save_users(users)
+def ask_quantity(chat_id):
+    if is_paused():
+        send_message(chat_id,
+                     "⏸ Layanan sedang jeda/istirahat. Order baru belum bisa dibuat, coba lagi nanti, ya.",
+                     reply_markup=start_keyboard())
+        return
     send_message(chat_id,
                  "🛒 Order — Open Jasa Reff Topnod\n\n"
+                 "Pilih jumlah reff (Rp1.000/reff):",
+                 reply_markup=url_keyboard([
+                     [("10 reff — Rp10.000", "qty:10")],
+                     [("30 reff — Rp30.000", "qty:30")],
+                 ]))
+
+def ask_referral(chat_id, quantity):
+    users = load_users()
+    users[str(chat_id)] = {"awaiting_code": True, "quantity": int(quantity)}
+    save_users(users)
+    send_message(chat_id,
+                 "🛒 Order %d reff — Rp%s\n\n"
                  "Kirim kode referral TopNod kamu (teks).\n"
-                 "Harga Rp10.000/order, 1 kode = 1 order, 10 akun didaftarkan pakai kode itu.\n\n"
-                 "Ketik /batal untuk batal.")
+                 "Sendy daftarkan %d akun pakai kode itu, progres dilaporkan per 5.\n\n"
+                 "Ketik /batal untuk batal." % (
+                     quantity, "{:,}".format(quantity * PRICE_PER_REF).replace(",", "."),
+                     quantity))
 
 def handle_referral_code(chat_id, user_id, code):
     users = load_users()
-    users.pop(str(chat_id), None)
+    state = users.pop(str(chat_id), None) or {}
     save_users(users)
-    order, err = create_order(chat_id, user_id, code)
+    quantity = int(state.get("quantity") or 10)
+    order, err = create_order(chat_id, user_id, code, quantity)
     if err:
         send_message(chat_id, "❌ %s" % err, reply_markup=start_keyboard())
         return
@@ -723,23 +783,27 @@ def handle_referral_code(chat_id, user_id, code):
     if pos <= 0 and order.get("status") == "queued":
         # Tidak ada order aktif: langsung giliran, terbitkan QRIS.
         if not active_order():
+            if is_paused():
+                send_message(chat_id, "✅ Order %s diterima (%d reff). Layanan sedang jeda, QRIS dikirim begitu jeda dibuka." % (
+                    order.get("order_id"), quantity))
+                return
             if issue_qris(order):
                 return
             send_message(chat_id, "✅ Order %s diterima. QRIS gagal dibuat, admin akan cek. Kode: %s" % (
                 order.get("order_id"), order.get("referral_code")))
             return
     if pos <= 0:
-        text = ("✅ Order %s diterima.\nKode referral: %s\n\n%s" % (
-            order.get("order_id"), order.get("referral_code"), queue_text(order)))
+        text = ("✅ Order %s diterima.\nKode referral: %s\nJumlah: %d reff\n\n%s" % (
+            order.get("order_id"), order.get("referral_code"), quantity, queue_text(order)))
     else:
-        text = ("✅ Order %s diterima.\nKode referral: %s\n\n%s\n"
+        text = ("✅ Order %s diterima.\nKode referral: %s\nJumlah: %d reff\n\n%s\n"
                 "Kamu belum perlu bayar. Bot kabari saat giliranmu tiba." % (
-                    order.get("order_id"), order.get("referral_code"), queue_text(order)))
+                    order.get("order_id"), order.get("referral_code"), quantity, queue_text(order)))
     send_message(chat_id, text, reply_markup=start_keyboard())
     send_message(ADMIN_CHAT_ID, "🆕 Order baru %s — kode %s — %s" % (
         order.get("order_id"), order.get("referral_code"), queue_text(order)))
 
-def admin_action(action, order_id, chat_id):
+def admin_action(action, order_id, chat_id, step_arg=None):
     orders = load_orders()
     o = find_order(orders, order_id)
     if not o:
@@ -752,26 +816,35 @@ def admin_action(action, order_id, chat_id):
             return
         o["started"] = True
         save_one_order(o)
-        send_message(buyer, "🔧 Pengerjaan order %s dimulai. Progres dilaporkan 5/10 lalu 10/10." % order_id)
+        qty = int(o.get("quantity") or 10)
+        send_message(buyer, "🔧 Pengerjaan order %s dimulai. Progres dilaporkan per 5 sampai %d/%d." % (order_id, qty, qty))
         send_message(chat_id, "▶️ Pengerjaan %s dimulai, pembeli sudah dikabari." % order_id)
-    elif action == "prog5":
+    elif action == "prog":
         if o.get("status") != "working":
             send_message(chat_id, "Order %s bukan status dikerjakan." % order_id)
             return
-        o["progress"] = 5
+        qty = int(o.get("quantity") or 10)
+        try:
+            step = int(step_arg)
+        except Exception:
+            step = 5
+        step = max(5, min(qty - 5 if qty > 5 else qty, step))
+        step = (step // 5) * 5
+        o["progress"] = step
         save_one_order(o)
-        send_message(buyer, "📈 Progres order %s: 5/10 akun sudah didaftarkan. Lanjut ke 10/10." % order_id)
-        send_message(chat_id, "📈 Progres %s jadi 5/10." % order_id)
+        send_message(buyer, "📈 Progres order %s: %d/%d akun sudah didaftarkan." % (order_id, step, qty))
+        send_message(chat_id, "📈 Progres %s jadi %d/%d." % (order_id, step, qty))
     elif action == "done":
         if o.get("status") != "working":
             send_message(chat_id, "Order %s bukan status dikerjakan." % order_id)
             return
-        o["progress"] = REFERRALS_PER_ORDER
+        o["progress"] = int(o.get("quantity") or 10)
         o["status"] = "done"
         o["done_at"] = int(time.time())
         save_one_order(o)
-        send_message(buyer, "✅ Selesai! Order %s: 10/10 akun sudah didaftarkan pakai kode referral kamu. Terima kasih! 🎉" % order_id)
-        send_message(chat_id, "✅ Order %s selesai (10/10)." % order_id)
+        qty = int(o.get("quantity") or 10)
+        send_message(buyer, "✅ Selesai! Order %s: %d/%d akun sudah didaftarkan pakai kode referral kamu. Terima kasih! 🎉" % (order_id, qty, qty))
+        send_message(chat_id, "✅ Order %s selesai (%d/%d)." % (order_id, qty, qty))
         log("order %s selesai" % order_id)
         advance_queue()
     elif action == "refund":
@@ -794,7 +867,7 @@ def handle_callback(cb):
         return
     answer_callback(cq_id)
     if data == "order":
-        ask_referral(chat_id)
+        ask_quantity(chat_id)
     elif data == "info":
         edit_message(chat_id, msg_id, info_text(), reply_markup=start_keyboard())
     elif data == "akun":
@@ -804,9 +877,55 @@ def handle_callback(cb):
             send_message(chat_id, "⛔ Akses ditolak. Panel ini hanya untuk admin.")
             return
         edit_message(chat_id, msg_id, admin_text(), reply_markup=admin_keyboard())
+    elif data == "pause":
+        if chat_id != ADMIN_CHAT_ID:
+            send_message(chat_id, "⛔ Akses ditolak.")
+            return
+        set_paused(True)
+        send_message(chat_id, "⏸ Layanan dijeda. Order baru dan pembayaran baru ditahan; antrean dan order yang ada tetap tersimpan.")
+        log("layanan dijeda admin")
+        try:
+            edit_message(chat_id, msg_id, admin_text(), reply_markup=admin_keyboard())
+        except Exception:
+            pass
+    elif data == "unpause":
+        if chat_id != ADMIN_CHAT_ID:
+            send_message(chat_id, "⛔ Akses ditolak.")
+            return
+        set_paused(False)
+        send_message(chat_id, "▶️ Layanan dibuka lagi.")
+        log("layanan dibuka admin")
+        try:
+            edit_message(chat_id, msg_id, admin_text(), reply_markup=admin_keyboard())
+        except Exception:
+            pass
+        try:
+            advance_queue()
+        except Exception as e:
+            log("advance_queue setelah buka gagal: %s" % e)
+    elif data.startswith("qty:"):
+        try:
+            qty = int(data.split(":", 1)[1])
+        except Exception:
+            qty = 10
+        if qty not in QUANTITY_CHOICES:
+            qty = 10
+        ask_referral(chat_id, qty)
     elif ":" in data:
-        action, oid = data.split(":", 1)
-        if action in ("mulai", "prog5", "done", "refund"):
+        parts = data.split(":")
+        action = parts[0]
+        if action == "prog" and len(parts) == 3:
+            if chat_id != ADMIN_CHAT_ID:
+                send_message(chat_id, "⛔ Akses ditolak.")
+                return
+            admin_action("prog", parts[1], chat_id, step_arg=parts[2])
+            try:
+                edit_message(chat_id, msg_id, admin_text(), reply_markup=admin_keyboard())
+            except Exception:
+                pass
+            return
+        oid = parts[1] if len(parts) > 1 else ""
+        if action in ("mulai", "done", "refund"):
             if chat_id != ADMIN_CHAT_ID:
                 send_message(chat_id, "⛔ Akses ditolak.")
                 return
