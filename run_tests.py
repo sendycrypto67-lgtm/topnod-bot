@@ -422,6 +422,24 @@ check("advance sekali terbit 1 QRIS", len(CREATE_BODIES) == 1, str(len(CREATE_BO
 b.advance_queue()
 check("advance kedua tidak terbit lagi", len(CREATE_BODIES) == 1, str(len(CREATE_BODIES)))
 
+# 23 syarat & ketentuan di /info
+_info = b.info_text()
+check("info ada S&K", "Syarat & Ketentuan" in _info)
+check("info maks 30 per kode", "Maksimal 30 referral per 1 kode referral" in _info)
+check("info 1 kode 1 order/hari", "1 kode referral = 1 order per hari" in _info and "reset besok" in _info)
+check("info slot 5", "5 order per hari" in _info)
+check("info kode TRTN", "TRTN" in _info)
+check("info pilihan 10/30", "10 reff Rp10.000" in _info and "30 reff Rp30.000" in _info)
+check("info antrean bayar giliran", "bayar saat gilirannya tiba" in _info)
+check("info QRIS 15 menit", "QRIS berlaku 15 menit" in _info and "nominal yang tepat" in _info)
+check("info estimasi bukan janji", "bukan janji pasti" in _info)
+check("info progres per 5", "per 5 referral" in _info)
+check("info jeda aman", "dijeda sementara" in _info and "tetap aman" in _info)
+check("info tanpa data pribadi", "tidak diminta data pribadi lain" in _info)
+check("info tanpa Sendy", "sendy" not in _info.lower() and "sennn" not in _info.lower())
+check("info tanpa TopWin", "topwin" not in _info.lower())
+check("info tanpa refund", "refund" not in _info.lower())
+
 print("\n%d PASS, %d FAIL (tmp %s)" % (PASS, FAIL, TMP))
 if FAILURES:
     print("Gagal: %s" % ", ".join(FAILURES))
