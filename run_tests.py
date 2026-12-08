@@ -15,6 +15,7 @@ import topnod_bot as b  # noqa: E402
 
 SENT = []          # (chat_id, text)
 PHOTOS = []        # (chat_id, path)
+CREATE_BODIES = []  # body POST /v1/transaction
 CHECK_MODE = {"mode": "unpaid"}  # paid | unpaid | unknown | error
 CREATE_MODE = {"mode": "ok"}     # ok | fail
 
@@ -33,11 +34,13 @@ def fake_send_photo(chat_id, path, caption=None, reply_markup=None):
 
 def fake_karuhun_request(method, path, body=None, timeout=30, extra_headers=None):
     if path == "/v1/transaction":
+        CREATE_BODIES.append(dict(body or {}))
         if CREATE_MODE["mode"] == "fail":
             return {"ok": False, "error": "karuhun HTTP 500: {}"}
+        amt = (body or {}).get("amount") or 10000
         return {"ok": True, "json": {"QrString": "000201010212FAKEQR",
                                      "token": "tok-123",
-                                     "amount": 10009}}
+                                     "amount": amt + 9}}
     if path == "/v1/payment/check":
         mode = CHECK_MODE["mode"]
         if mode == "paid":
@@ -68,13 +71,15 @@ def check(name, cond, detail=""):
         print("FAIL %s %s" % (name, detail))
 
 def reset_data():
-    for f in ("orders.json", "orders.json.bak", "users.json", "users.json.bak"):
+    for f in ("orders.json", "orders.json.bak", "users.json", "users.json.bak",
+              "paused.json", "paused.json.bak"):
         try:
             os.remove(os.path.join(TMP, f))
         except FileNotFoundError:
             pass
     SENT.clear()
     PHOTOS.clear()
+    CREATE_BODIES.clear()
     CHECK_MODE["mode"] = "unpaid"
     CREATE_MODE["mode"] = "ok"
 
@@ -144,12 +149,12 @@ check("order1 txid tersimpan", orders[0].get("karuhun_transaction_id") == "tx-1"
 check("buyer dikabari bayar", any("Pembayaran order" in t and "terdeteksi" in t for t in buyer_texts(201)))
 check("admin dikabari bayar", any("sudah dibayar" in t for t in buyer_texts(b.ADMIN_CHAT_ID)))
 
-# 9 admin: mulai -> prog5 -> done, lalu order2 maju ke QRIS
+# 9 admin: mulai -> prog 5 -> done, lalu order2 maju ke QRIS
 b.admin_action("mulai", orders[0]["order_id"], b.ADMIN_CHAT_ID)
 o = b.find_order(b.load_orders(), orders[0]["order_id"])
 check("mulai set started", o.get("started") is True)
 check("buyer dikabari mulai", any("Pengerjaan order" in t and "dimulai" in t for t in buyer_texts(201)))
-b.admin_action("prog5", orders[0]["order_id"], b.ADMIN_CHAT_ID)
+b.admin_action("prog", orders[0]["order_id"], b.ADMIN_CHAT_ID, step_arg=5)
 o = b.find_order(b.load_orders(), orders[0]["order_id"])
 check("prog5 = 5", o.get("progress") == 5)
 check("buyer dikabari 5/10", any("5/10" in t for t in buyer_texts(201)))
@@ -219,14 +224,135 @@ with open(os.path.join(TMP, "orders.json"), "w", encoding="utf-8") as f:
 check("pulih dari bak", b.load_orders() == [{"order_id": "X1", "status": "queued"}])
 
 # 15 konstanta + teks
-check("harga 10000", b.PRICE == 10000)
+check("harga per reff 1000", b.PRICE_PER_REF == 1000)
+check("pilihan jumlah 10/30", b.QUANTITY_CHOICES == (10, 30))
 check("slot 5", b.DAILY_SLOTS == 5)
-check("referral 10", b.REFERRALS_PER_ORDER == 10)
-check("start ada harga+slot+estimasi", "Rp10.000" in b.start_text() and "1-2 jam" in b.start_text() and "5" in b.start_text())
+check("start ada harga+slot+estimasi", "Rp10.000" in b.start_text() and "Rp30.000" in b.start_text() and "1-2 jam" in b.start_text() and "5" in b.start_text())
 check("start ada tombol Order", any(btn.get("text") == "🛒 Order" for row in b.start_keyboard()["inline_keyboard"] for btn in row))
 check("admin bukan admin ditolak", (lambda: (SENT.clear(), b.handle_admin(12345), any("Akses ditolak" in t for t in buyer_texts(12345))))()[2])
 check("info ada antrean", "antrean" in b.info_text().lower())
 check("qr image tanpa segno aman", b.karuhun_qr_image_local("", "T1") is None)
+
+# 16 pilihan jumlah 10/30 + nominal QRIS
+reset_data()
+o10, err = b.create_order(401, 401, "Q-10", 10)
+check("order 10 harga 10000", err is None and o10.get("price") == 10000 and o10.get("quantity") == 10, str(err))
+o30, err = b.create_order(402, 402, "Q-30", 30)
+check("order 30 harga 30000", err is None and o30.get("price") == 30000 and o30.get("quantity") == 30, str(err))
+o_bad, err_bad = b.create_order(403, 403, "Q-20", 20)
+check("jumlah 20 ditolak", o_bad is None and err_bad and "10 atau 30" in err_bad, str(err_bad))
+# QRIS order pertama (10) nominal 10000, lalu order 30 nominal 30000
+b.advance_queue()
+check("QRIS 10 nominal 10000", CREATE_BODIES and CREATE_BODIES[-1].get("amount") == 10000, str(CREATE_BODIES))
+check("QRIS provider shopee", CREATE_BODIES and CREATE_BODIES[-1].get("provider") == "shopee:shopee-1")
+orders = b.load_orders()
+o10["status"] = "done"
+b.save_one_order(o10)
+b.advance_queue()
+check("QRIS 30 nominal 30000", CREATE_BODIES and CREATE_BODIES[-1].get("amount") == 30000, str(CREATE_BODIES))
+
+# 17 slot tetap 5 walau campuran jumlah
+reset_data()
+for i, q in enumerate((10, 30, 10, 30, 30)):
+    o, err = b.create_order(500 + i, 500 + i, "MIX%d" % i, q)
+    check("slot campur buat %d (%d reff)" % (i, q), err is None, str(err))
+check("slot campur habis", b.slots_remaining() == 0)
+o6, err6 = b.create_order(599, 599, "MIX6", 30)
+check("slot campur ke-6 ditolak", o6 is None and err6 and "habis" in err6)
+
+# 18 progres order 30: 5/30 .. 25/30, selesai 30/30
+reset_data()
+b.handle_referral_code(601, 601, "P-30")
+# pilih qty 30 lewat callback dulu? handle_referral_code default 10; buat 30 langsung:
+reset_data()
+o30, _ = b.create_order(601, 601, "P-30", 30)
+o30["status"] = "working"
+b.save_one_order(o30)
+for step in (5, 10, 15, 20, 25):
+    b.admin_action("prog", o30["order_id"], b.ADMIN_CHAT_ID, step_arg=step)
+    o = b.find_order(b.load_orders(), o30["order_id"])
+    check("prog 30 step %d" % step, o.get("progress") == step, str(o.get("progress")))
+    check("buyer dikabari %d/30" % step, any("%d/30" % step in t for t in buyer_texts(601)))
+b.admin_action("done", o30["order_id"], b.ADMIN_CHAT_ID)
+o = b.find_order(b.load_orders(), o30["order_id"])
+check("done 30/30", o.get("status") == "done" and o.get("progress") == 30, str(o))
+check("buyer dikabari 30/30", any("30/30" in t for t in buyer_texts(601)))
+# tombol admin progres menyesuaikan total
+kb = b.admin_keyboard()
+check("admin ada tombol jeda", any("Jeda layanan" in btn.get("text", "") for row in kb["inline_keyboard"] for btn in row))
+reset_data()
+o30, _ = b.create_order(602, 602, "P-30B", 30)
+o30["status"] = "working"
+b.save_one_order(o30)
+kb = b.admin_keyboard()
+texts = [btn.get("text", "") for row in kb["inline_keyboard"] for btn in row]
+check("admin tombol 5/30", any("5/30" in t for t in texts), str(texts))
+check("admin tombol 25/30", any("25/30" in t for t in texts), str(texts))
+check("admin tombol selesai 30/30", any("30/30" in t for t in texts), str(texts))
+check("admin tombol 10/10 tidak ada utk 30", not any("10/10" in t for t in texts), str(texts))
+
+# 19 alur pilih jumlah lewat callback qty:30
+reset_data()
+b.handle_callback({"id": "cb1", "data": "qty:30",
+                   "message": {"chat": {"id": 701}, "message_id": 1}})
+check("qty:30 minta kode 30 reff", any("30 reff" in t for t in buyer_texts(701)), str(buyer_texts(701)))
+b.handle_referral_code(701, 701, "CB-30")
+o = b.load_orders()[0]
+check("callback order 30", o.get("quantity") == 30 and o.get("price") == 30000, str(o))
+
+# 20 fitur jeda
+reset_data()
+check("awal tidak jeda", b.is_paused() is False)
+check("start tanpa jeda", "JEDA" not in b.start_text())
+b.handle_callback({"id": "cb2", "data": "pause",
+                   "message": {"chat": {"id": b.ADMIN_CHAT_ID}, "message_id": 2}})
+check("pause via admin", b.is_paused() is True)
+check("jeda tersimpan di file", os.path.exists(os.path.join(TMP, "paused.json")))
+check("start tampil jeda", "JEDA" in b.start_text() or "jeda" in b.start_text())
+check("admin tampil JEDA", "JEDA" in b.admin_text())
+o, err = b.create_order(801, 801, "JEDA-1", 10)
+check("order baru ditolak saat jeda", o is None and err and "jeda" in err.lower(), str(err))
+# order yang sudah ada tetap tersimpan, antrean tidak maju saat jeda
+b.set_paused(False)
+o1, _ = b.create_order(801, 801, "JEDA-1", 10)
+b.set_paused(True)
+o2, err2 = b.create_order(802, 802, "JEDA-2", 30)
+check("order kedua ditolak saat jeda", o2 is None, str(err2))
+# buat order kedua manual (simulasi order masuk sebelum jeda) lalu cek advance tertahan
+orders = b.load_orders()
+o1["status"] = "queued"
+orders.append({"order_id": "TN-TEST-2", "buyer_chat_id": 802, "buyer_id": 802,
+               "referral_code": "JEDA-2", "quantity": 30, "price": 30000,
+               "status": "queued", "progress": 0, "started": False,
+               "created_at": int(time.time()) + 1, "karuhun_regen_count": 0})
+b.save_orders(orders)
+check("advance tertahan saat jeda", b.advance_queue() is None)
+orders = b.load_orders()
+check("order tetap queued saat jeda", orders[0].get("status") == "queued" and orders[1].get("status") == "queued")
+# poll juga tertahan: QRIS kedaluwarsa tidak diproses saat jeda
+orders[0]["status"] = "awaiting_karuhun"
+orders[0]["karuhun_token"] = "tok-1"
+orders[0]["karuhun_expired_at"] = int(time.time()) - 1000
+b.save_orders(orders)
+CHECK_MODE["mode"] = "unpaid"
+b.karuhun_poll_once()
+o = b.find_order(b.load_orders(), orders[0]["order_id"])
+check("poll tertahan saat jeda", o.get("status") == "awaiting_karuhun", str(o.get("status")))
+# buka lagi: antrean lanjut, QRIS terbit, poll jalan
+b.handle_callback({"id": "cb3", "data": "unpause",
+                   "message": {"chat": {"id": b.ADMIN_CHAT_ID}, "message_id": 3}})
+check("unpause via admin", b.is_paused() is False)
+b.karuhun_poll_once()
+o = b.find_order(b.load_orders(), orders[0]["order_id"])
+check("poll jalan setelah buka (expired)", o.get("status") == "expired_karuhun", str(o.get("status")))
+o2 = b.find_order(b.load_orders(), "TN-TEST-2")
+check("antrean lanjut setelah buka", o2.get("status") == "awaiting_karuhun", str(o2.get("status")))
+check("QRIS 30 nominal 30000", CREATE_BODIES and CREATE_BODIES[-1].get("amount") == 30000, str(CREATE_BODIES))
+# toggle jeda hanya admin
+SENT.clear()
+b.handle_callback({"id": "cb4", "data": "pause",
+                   "message": {"chat": {"id": 999}, "message_id": 4}})
+check("pause bukan admin ditolak", b.is_paused() is False and any("Akses ditolak" in t for t in buyer_texts(999)))
 
 print("\n%d PASS, %d FAIL (tmp %s)" % (PASS, FAIL, TMP))
 if FAILURES:
