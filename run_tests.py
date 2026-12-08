@@ -72,7 +72,8 @@ def check(name, cond, detail=""):
 
 def reset_data():
     for f in ("orders.json", "orders.json.bak", "users.json", "users.json.bak",
-              "paused.json", "paused.json.bak"):
+              "paused.json", "paused.json.bak",
+              "pause_waiters.json", "pause_waiters.json.bak"):
         try:
             os.remove(os.path.join(TMP, f))
         except FileNotFoundError:
@@ -439,6 +440,35 @@ check("info tanpa data pribadi", "tidak diminta data pribadi lain" in _info)
 check("info tanpa Sendy", "sendy" not in _info.lower() and "sennn" not in _info.lower())
 check("info tanpa TopWin", "topwin" not in _info.lower())
 check("info tanpa refund", "refund" not in _info.lower())
+
+# 24 notifikasi ke pembeli yang mencoba order saat jeda
+reset_data()
+b.set_paused(True)
+SENT.clear()
+b.ask_quantity(1101)
+check("jeda catat penunggu", b.load_pause_waiters() == [1101], str(b.load_pause_waiters()))
+check("jeda pesan janji kabar buka", any("dikabari" in t and "buka lagi" in t for t in buyer_texts(1101)), str(buyer_texts(1101)))
+b.ask_quantity(1101)
+check("penunggu tidak ganda", b.load_pause_waiters() == [1101], str(b.load_pause_waiters()))
+b.ask_quantity(1102)
+check("penunggu kedua tercatat", b.load_pause_waiters() == [1101, 1102], str(b.load_pause_waiters()))
+check("penunggu tersimpan di file", os.path.exists(os.path.join(TMP, "pause_waiters.json")))
+b.ask_quantity(b.ADMIN_CHAT_ID)
+check("admin bukan penunggu", b.ADMIN_CHAT_ID not in b.load_pause_waiters(), str(b.load_pause_waiters()))
+SENT.clear()
+b.handle_callback({"id": "cb5", "data": "unpause",
+                   "message": {"chat": {"id": b.ADMIN_CHAT_ID}, "message_id": 5}})
+check("unpause kirim kabar buka ke penunggu", any("sudah buka lagi" in t for t in buyer_texts(1101)) and any("sudah buka lagi" in t for t in buyer_texts(1102)), str(SENT))
+check("daftar penunggu kosong setelah buka", b.load_pause_waiters() == [], str(b.load_pause_waiters()))
+check("admin tahu jumlah dikabari", any("2 pembeli" in t for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+SENT.clear()
+b.set_paused(True)
+b.handle_callback({"id": "cb6", "data": "unpause",
+                   "message": {"chat": {"id": b.ADMIN_CHAT_ID}, "message_id": 6}})
+check("unpause tanpa penunggu diam", not any("sudah buka lagi" in t for (_, t) in SENT), str(SENT))
+_all = " ".join(t for (_, t) in SENT)
+check("notifikasi tanpa Sendy/TopWin/refund", "sendy" not in _all.lower() and "topwin" not in _all.lower() and "refund" not in _all.lower(), _all)
+check("info janji kabar buka", "akan dikabari begitu layanan buka lagi" in b.info_text())
 
 print("\n%d PASS, %d FAIL (tmp %s)" % (PASS, FAIL, TMP))
 if FAILURES:
