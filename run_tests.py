@@ -373,6 +373,55 @@ b.handle_referral_code(907, 907, "SALAHKODE")
 check("aljur kode salah ditolak sopan", any("TRTN" in t and "Cek lagi" in t for t in buyer_texts(907)), str(buyer_texts(907)))
 check("order tidak dibuat utk kode salah", len(b.load_orders()) == 2)
 
+# 22 kunci atomik: slot terakhir + kode ganda + race dua thread
+reset_data()
+for i in range(4):
+    o, err = b.create_order(1000 + i, 1000 + i, "TRTN-LOCK%d" % i, 10)
+    check("kunci isi slot %d" % i, err is None, str(err))
+check("kunci sisa slot 1", b.slots_remaining() == 1)
+o5, err5 = b.create_order(1005, 1005, "TRTN-LOCK5", 10)
+check("kunci slot terakhir lolos", err5 is None and o5 is not None, str(err5))
+o6, err6 = b.create_order(1006, 1006, "TRTN-LOCK6", 10)
+check("kunci slot ke-6 ditolak", o6 is None and err6 and "habis" in err6, str(err6))
+reset_data()
+o, err = b.create_order(1010, 1010, "TRTN-DUP1", 10)
+check("kunci kode pertama lolos", err is None, str(err))
+o2, err2 = b.create_order(1011, 1011, "trtn-dup1", 30)
+check("kunci kode sama ditolak", o2 is None and err2 and "sudah dipakai" in err2, str(err2))
+# race: dua thread bersamaan saat sisa slot 1 — tepat satu yang lolos
+reset_data()
+for i in range(4):
+    b.create_order(1020 + i, 1020 + i, "TRTN-RACE%d" % i, 10)
+import threading as _th
+_results = []
+def _race_create(n):
+    o, err = b.create_order(1030 + n, 1030 + n, "TRTN-RACEX%d" % n, 10)
+    _results.append((o is not None, err))
+_t1 = _th.Thread(target=_race_create, args=(1,))
+_t2 = _th.Thread(target=_race_create, args=(2,))
+_t1.start(); _t2.start(); _t1.join(); _t2.join()
+check("race slot: tepat satu lolos", sum(1 for ok, _ in _results if ok) == 1, str(_results))
+check("race slot: satu ditolak habis", sum(1 for ok, e in _results if not ok and e and "habis" in e) == 1, str(_results))
+check("race slot: total tetap 5", len(b.load_orders()) == 5)
+# race kode sama: dua thread kode identik — tepat satu yang lolos
+reset_data()
+_results.clear()
+def _race_dup(n):
+    o, err = b.create_order(1040 + n, 1040 + n, "TRTN-DUPX", 10)
+    _results.append((o is not None, err))
+_t1 = _th.Thread(target=_race_dup, args=(1,))
+_t2 = _th.Thread(target=_race_dup, args=(2,))
+_t1.start(); _t2.start(); _t1.join(); _t2.join()
+check("race kode: tepat satu lolos", sum(1 for ok, _ in _results if ok) == 1, str(_results))
+check("race kode: satu ditolak ganda", sum(1 for ok, e in _results if not ok and e and "sudah dipakai" in e) == 1, str(_results))
+# advance_queue idempoten: dua panggilan berurutan hanya terbitkan satu QRIS
+reset_data()
+CREATE_BODIES.clear()
+b.handle_referral_code(1050, 1050, "TRTN-ADV1")
+check("advance sekali terbit 1 QRIS", len(CREATE_BODIES) == 1, str(len(CREATE_BODIES)))
+b.advance_queue()
+check("advance kedua tidak terbit lagi", len(CREATE_BODIES) == 1, str(len(CREATE_BODIES)))
+
 print("\n%d PASS, %d FAIL (tmp %s)" % (PASS, FAIL, TMP))
 if FAILURES:
     print("Gagal: %s" % ", ".join(FAILURES))
