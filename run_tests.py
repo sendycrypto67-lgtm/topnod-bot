@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Tes mock-only untuk topnod_bot.py. Tidak pernah memanggil
+Telegram/Karuhun asli. Jalankan: python3 run_tests.py"""
+import os
+import sys
+import tempfile
+import time
+
+TMP = tempfile.mkdtemp(prefix="topnod_test_")
+os.environ["TOPNOD_DATA_DIR"] = TMP
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import topnod_bot as b  # noqa: E402
+
+SENT = []          # (chat_id, text)
+PHOTOS = []        # (chat_id, path)
+CHECK_MODE = {"mode": "unpaid"}  # paid | unpaid | unknown | error
+CREATE_MODE = {"mode": "ok"}     # ok | fail
+
+def fake_tg_call(method, params=None, timeout=30):
+    if method == "sendMessage":
+        SENT.append((params.get("chat_id"), params.get("text", "")))
+        return {"ok": True, "result": {"message_id": 1}}
+    if method in ("answerCallbackQuery", "editMessageText", "setMyCommands", "setChatMenuButton"):
+        return {"ok": True, "result": True}
+    return {"ok": True, "result": []}
+
+def fake_send_photo(chat_id, path, caption=None, reply_markup=None):
+    PHOTOS.append((chat_id, path))
+    SENT.append((chat_id, caption or ""))
+    return {"ok": True, "result": {"message_id": 2}}
+
+def fake_karuhun_request(method, path, body=None, timeout=30, extra_headers=None):
+    if path == "/v1/transaction":
+        if CREATE_MODE["mode"] == "fail":
+            return {"ok": False, "error": "karuhun HTTP 500: {}"}
+        return {"ok": True, "json": {"QrString": "000201010212FAKEQR",
+                                     "token": "tok-123",
+                                     "amount": 10009}}
+    if path == "/v1/payment/check":
+        mode = CHECK_MODE["mode"]
+        if mode == "paid":
+            return {"ok": True, "json": {"status": "paid", "transactionId": "tx-1"}}
+        if mode == "unpaid":
+            return {"ok": True, "json": {"status": "pending"}}
+        if mode == "unknown":
+            return {"ok": True, "json": {"status": "weird-status-xyz"}}
+        return {"ok": False, "error": "timeout"}
+    return {"ok": False, "error": "path tidak dikenal"}
+
+b.tg_call = fake_tg_call
+b.send_photo = fake_send_photo
+b.karuhun_request = fake_karuhun_request
+
+PASS = 0
+FAIL = 0
+FAILURES = []
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("PASS %s" % name)
+    else:
+        FAIL += 1
+        FAILURES.append(name)
+        print("FAIL %s %s" % (name, detail))
+
+def reset_data():
+    for f in ("orders.json", "orders.json.bak", "users.json", "users.json.bak"):
+        try:
+            os.remove(os.path.join(TMP, f))
+        except FileNotFoundError:
+            pass
+    SENT.clear()
+    PHOTOS.clear()
+    CHECK_MODE["mode"] = "unpaid"
+    CREATE_MODE["mode"] = "ok"
+
+def buyer_texts(chat_id):
+    return [t for (c, t) in SENT if c == chat_id]
+
+# 1-3 gateway_payment_state
+check("gw paid status", b.gateway_payment_state({"status": "paid"})[0] == "paid")
+check("gw paid nested", b.gateway_payment_state({"data": {"transaction": {"status": "completed", "transactionId": "x"}}}) == ("paid", "x"))
+check("gw paid flag", b.gateway_payment_state({"paid": True})[0] == "paid")
+check("gw unpaid", b.gateway_payment_state({"status": "pending"})[0] == "unpaid")
+check("gw unpaid expired", b.gateway_payment_state({"status": "expired"})[0] == "unpaid")
+check("gw unknown kosong", b.gateway_payment_state({})[0] == "unknown")
+check("gw unknown status", b.gateway_payment_state({"status": "aneh"})[0] == "unknown")
+check("gw unknown bukan dict", b.gateway_payment_state(None)[0] == "unknown")
+
+# 4 karuhun_tx_fields
+qr, tok = b.karuhun_tx_fields({"QrString": "QR1", "token": "T1"})
+check("tx fields atas", qr == "QR1" and tok == "T1")
+qr, tok = b.karuhun_tx_fields({"data": {"qrString": "QR2", "transactionId": "T2"}})
+check("tx fields data", qr == "QR2" and tok == "T2")
+check("tx fields kosong", b.karuhun_tx_fields({}) == (None, None))
+
+# 5 slot 5/hari
+reset_data()
+made = []
+for i in range(5):
+    o, err = b.create_order(100 + i, 100 + i, "KODE%d" % i)
+    made.append(o)
+    check("slot buat %d" % i, err is None, str(err))
+check("slot habis", b.slots_remaining() == 0)
+o6, err6 = b.create_order(999, 999, "KODE6")
+check("slot ke-6 ditolak", o6 is None and err6 and "habis" in err6, str(err6))
+
+# 6 duplikat kode referral
+reset_data()
+o, err = b.create_order(111, 111, "AbC-123")
+check("buat pertama ok", err is None, str(err))
+o2, err2 = b.create_order(222, 222, " abc-123 ")
+check("duplikat kode ditolak", o2 is None and err2 and "sudah dipakai" in err2, str(err2))
+check("slot tidak termakan duplikat", b.slots_remaining() == 4)
+
+# 7 antrean: order1 langsung QRIS, order2 antre tanpa bayar
+reset_data()
+b.handle_referral_code(201, 201, "REF-A")
+orders = b.load_orders()
+check("order1 dibuat", len(orders) == 1)
+check("order1 awaiting_karuhun", orders[0].get("status") == "awaiting_karuhun", str(orders[0].get("status")))
+check("order1 token", orders[0].get("karuhun_token") == "tok-123")
+check("order1 nominal 10009", orders[0].get("karuhun_amount") == 10009, str(orders[0].get("karuhun_amount")))
+check("order1 TTL 900", orders[0].get("karuhun_expired_at") - orders[0].get("karuhun_created_at") == 900)
+b.handle_referral_code(202, 202, "REF-B")
+orders = b.load_orders()
+check("order2 queued", orders[1].get("status") == "queued", str(orders[1].get("status")))
+check("order2 posisi 1", b.queue_position(orders[1]) == 1, str(b.queue_position(orders[1])))
+check("order2 tanpa token", not orders[1].get("karuhun_token"))
+check("order2 teks antrean", any("antrean #1" in t for t in buyer_texts(202)), str(buyer_texts(202)))
+check("order1 teks giliran", any("Giliran kamu tiba" in t for t in buyer_texts(201)), str(buyer_texts(201)))
+check("qr tidak dikirim sbg teks", not any("FAKEQR" in t for (_, t) in SENT))
+
+# 8 bayar terdeteksi -> working
+CHECK_MODE["mode"] = "paid"
+b.karuhun_poll_once()
+orders = b.load_orders()
+check("order1 working setelah bayar", orders[0].get("status") == "working", str(orders[0].get("status")))
+check("order1 txid tersimpan", orders[0].get("karuhun_transaction_id") == "tx-1")
+check("buyer dikabari bayar", any("Pembayaran order" in t and "terdeteksi" in t for t in buyer_texts(201)))
+check("admin dikabari bayar", any("sudah dibayar" in t for t in buyer_texts(b.ADMIN_CHAT_ID)))
+
+# 9 admin: mulai -> prog5 -> done, lalu order2 maju ke QRIS
+b.admin_action("mulai", orders[0]["order_id"], b.ADMIN_CHAT_ID)
+o = b.find_order(b.load_orders(), orders[0]["order_id"])
+check("mulai set started", o.get("started") is True)
+check("buyer dikabari mulai", any("Pengerjaan order" in t and "dimulai" in t for t in buyer_texts(201)))
+b.admin_action("prog5", orders[0]["order_id"], b.ADMIN_CHAT_ID)
+o = b.find_order(b.load_orders(), orders[0]["order_id"])
+check("prog5 = 5", o.get("progress") == 5)
+check("buyer dikabari 5/10", any("5/10" in t for t in buyer_texts(201)))
+b.admin_action("done", orders[0]["order_id"], b.ADMIN_CHAT_ID)
+orders = b.load_orders()
+o1 = b.find_order(orders, "TN-" + b.wib_today().replace("-", "") + "-001")
+o2 = orders[1]
+check("done status", o1.get("status") == "done" and o1.get("progress") == 10, str(o1))
+check("buyer dikabari 10/10", any("10/10" in t for t in buyer_texts(201)))
+check("order2 maju ke QRIS", o2.get("status") == "awaiting_karuhun", str(o2.get("status")))
+check("order2 dikabari giliran", any("Giliran kamu tiba" in t for t in buyer_texts(202)))
+
+# 10 kedaluwarsa: order2 tidak bayar -> expired, order3 maju
+b.handle_referral_code(203, 203, "REF-C")
+orders = b.load_orders()
+o2 = b.find_order(orders, orders[1]["order_id"])
+o2["karuhun_expired_at"] = int(time.time()) - 400  # lewat TTL+grace
+b.save_one_order(o2)
+CHECK_MODE["mode"] = "unpaid"
+SENT.clear()
+b.karuhun_poll_once()
+orders = b.load_orders()
+o2 = b.find_order(orders, o2["order_id"])
+o3 = orders[2]
+check("order2 expired", o2.get("status") == "expired_karuhun", str(o2.get("status")))
+check("buyer dikabari expired", any("kedaluwarsa" in t for t in buyer_texts(202)))
+check("order3 maju ke QRIS", o3.get("status") == "awaiting_karuhun", str(o3.get("status")))
+check("slot bebas setelah expired", b.slots_remaining() == 3)
+
+# 11 unknown tidak kedaluwarsa
+o3["karuhun_expired_at"] = int(time.time()) - 400
+b.save_one_order(o3)
+CHECK_MODE["mode"] = "unknown"
+b.karuhun_poll_once()
+o3 = b.find_order(b.load_orders(), o3["order_id"])
+check("unknown tidak expired", o3.get("status") == "awaiting_karuhun", str(o3.get("status")))
+CHECK_MODE["mode"] = "error"
+b.karuhun_poll_once()
+o3 = b.find_order(b.load_orders(), o3["order_id"])
+check("error cek tidak expired", o3.get("status") == "awaiting_karuhun", str(o3.get("status")))
+
+# 12 refund admin: order3 bayar dulu lalu refund, pembeli tidak punya tombol refund
+CHECK_MODE["mode"] = "paid"
+b.karuhun_poll_once()
+o3 = b.find_order(b.load_orders(), o3["order_id"])
+check("order3 working", o3.get("status") == "working")
+check("admin panel ada Refund", any(
+    "Refund" in btn.get("text", "") for row in b.admin_keyboard()["inline_keyboard"] for btn in row))
+SENT.clear()
+b.admin_action("refund", o3["order_id"], b.ADMIN_CHAT_ID)
+o3 = b.find_order(b.load_orders(), o3["order_id"])
+check("refund status", o3.get("status") == "refunded")
+check("buyer refund tanpa kata refund fitur", any("dibatalkan dan dana dikembalikan admin" in t for t in buyer_texts(203)), str(buyer_texts(203)))
+check("buyer start tanpa Refund", "Refund" not in b.start_text() and "refund" not in b.start_text().lower())
+
+# 13 409 berhenti
+check("409 stop", b.process_updates_result({"ok": False, "error_code": 409, "description": "Conflict"}) is False)
+check("bukan 409 lanjut", b.process_updates_result({"ok": True, "result": []}) is True)
+check("409 kabari admin sekali", any("409" in t for t in buyer_texts(b.ADMIN_CHAT_ID)))
+
+# 14 simpan atomik + pulih dari .bak
+reset_data()
+b.save_orders([{"order_id": "X1", "status": "queued"}])
+check("save/load", b.load_orders() == [{"order_id": "X1", "status": "queued"}])
+with open(os.path.join(TMP, "orders.json"), "w", encoding="utf-8") as f:
+    f.write("{rusak")
+check("pulih dari bak", b.load_orders() == [{"order_id": "X1", "status": "queued"}])
+
+# 15 konstanta + teks
+check("harga 10000", b.PRICE == 10000)
+check("slot 5", b.DAILY_SLOTS == 5)
+check("referral 10", b.REFERRALS_PER_ORDER == 10)
+check("start ada harga+slot+estimasi", "Rp10.000" in b.start_text() and "1-2 jam" in b.start_text() and "5" in b.start_text())
+check("start ada tombol Order", any(btn.get("text") == "🛒 Order" for row in b.start_keyboard()["inline_keyboard"] for btn in row))
+check("admin bukan admin ditolak", (lambda: (SENT.clear(), b.handle_admin(12345), any("Akses ditolak" in t for t in buyer_texts(12345))))()[2])
+check("info ada antrean", "antrean" in b.info_text().lower())
+check("qr image tanpa segno aman", b.karuhun_qr_image_local("", "T1") is None)
+
+print("\n%d PASS, %d FAIL (tmp %s)" % (PASS, FAIL, TMP))
+if FAILURES:
+    print("Gagal: %s" % ", ".join(FAILURES))
+sys.exit(1 if FAIL else 0)
