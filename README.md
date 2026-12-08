@@ -34,3 +34,10 @@ python3 run_tests.py
 
 Lihat service systemd `topnod-bot.service` (WorkingDirectory
 `/root/topnod-bot`, `Restart=always`).
+
+## Rencana berikut (belum dibangun)
+
+- **Tambah slot** (rencana Sendy, 9 Des 2026): fitur di panel /admin
+  supaya admin bisa menambah slot harian di atas 5 kalau dibutuhkan.
+  Fase berikut, setelah peluncuran lancar dan bot stabil. Jangan
+  dibangun sebelum Sendy memintanya.
