@@ -687,7 +687,21 @@ def info_text():
             "berikutnya. Kalau ada order lain sedang dikerjakan, kamu masuk "
             "antrean tanpa bayar dulu, baru bayar saat giliranmu tiba.\n"
             "💳 Bayar pakai QRIS otomatis (ShopeePay).\n\n"
-            "Cara order: tekan 🛒 Order, pilih jumlah, lalu kirim kode referral TopNod kamu." % PRODUCT_NAME)
+            "Cara order: tekan 🛒 Order, pilih jumlah, lalu kirim kode referral TopNod kamu.\n\n"
+            "📜 Syarat & Ketentuan\n"
+            "1. 1 kode referral = 1 order per hari, reset besok.\n"
+            "2. Maksimal 30 referral per 1 kode referral per hari.\n"
+            "3. Pilihan order: 10 reff Rp10.000 atau 30 reff Rp30.000.\n"
+            "4. Slot terbatas 5 order per hari; kalau habis, coba lagi besok.\n"
+            "5. Kode referral harus diawali TRTN.\n"
+            "6. Order dikerjakan satu per satu sesuai antrean; pembeli bayar "
+            "saat gilirannya tiba.\n"
+            "7. QRIS berlaku 15 menit, bayar dengan nominal yang tepat.\n"
+            "8. Estimasi pengerjaan 1-2 jam, hanya estimasi bukan janji pasti.\n"
+            "9. Progres pengerjaan dilaporkan per 5 referral.\n"
+            "10. Layanan bisa dijeda sementara saat admin istirahat; order "
+            "yang sudah masuk tetap aman dan lanjut setelah jeda dibuka.\n"
+            "11. Pembeli hanya diminta kode referral, tidak diminta data pribadi lain." % PRODUCT_NAME)
 
 def my_orders_text(chat_id):
     mine = [o for o in load_orders() if o.get("buyer_chat_id") == chat_id]
