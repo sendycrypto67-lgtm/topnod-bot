@@ -2,9 +2,16 @@
 
 Bot Telegram @topnodreff_bot — Open Jasa Reff Topnod.
 
-- 1 order = 1 kode referral milik pembeli, Rp10.000/order.
-- Sendy mendaftarkan 10 akun pakai kode itu (progres 5/10, 10/10).
+- 1 order = 1 kode referral milik pembeli, Rp1.000/reff.
+- Pilihan jumlah: 10 reff = Rp10.000, 30 reff = Rp30.000.
+- Sendy mendaftarkan akun pakai kode itu, progres per 5
+  (10 reff: 5/10, 10/10; 30 reff: 5/30 ... 30/30).
 - Stok 5 order/hari (WIB), 1 kode referral = 1 order/hari.
+  Order 30 reff tetap makan 1 slot.
+- Fitur jeda: toggle Jeda/Buka di panel /admin (tersimpan di
+  paused.json, tahan restart). Saat jeda: tidak ada order baru
+  atau pembayaran baru; antrean dan order yang ada lanjut lagi
+  begitu jeda dibuka.
 - Antrean: satu order dikerjakan sampai selesai, baru lanjut berikutnya.
   Pembeli masuk antrean tanpa bayar, baru bayar saat gilirannya tiba.
 - Bayar QRIS Otomatis Karuhun (ShopeePay). Refund hanya dari panel admin.
