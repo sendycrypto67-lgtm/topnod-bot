@@ -107,31 +107,31 @@ check("tx fields kosong", b.karuhun_tx_fields({}) == (None, None))
 reset_data()
 made = []
 for i in range(5):
-    o, err = b.create_order(100 + i, 100 + i, "KODE%d" % i)
+    o, err = b.create_order(100 + i, 100 + i, "TRTN-KODE%d" % i)
     made.append(o)
     check("slot buat %d" % i, err is None, str(err))
 check("slot habis", b.slots_remaining() == 0)
-o6, err6 = b.create_order(999, 999, "KODE6")
+o6, err6 = b.create_order(999, 999, "TRTN-KODE6")
 check("slot ke-6 ditolak", o6 is None and err6 and "habis" in err6, str(err6))
 
 # 6 duplikat kode referral
 reset_data()
-o, err = b.create_order(111, 111, "AbC-123")
+o, err = b.create_order(111, 111, "TRTN-ABC123")
 check("buat pertama ok", err is None, str(err))
-o2, err2 = b.create_order(222, 222, " abc-123 ")
+o2, err2 = b.create_order(222, 222, " trtn-abc123 ")
 check("duplikat kode ditolak", o2 is None and err2 and "sudah dipakai" in err2, str(err2))
 check("slot tidak termakan duplikat", b.slots_remaining() == 4)
 
 # 7 antrean: order1 langsung QRIS, order2 antre tanpa bayar
 reset_data()
-b.handle_referral_code(201, 201, "REF-A")
+b.handle_referral_code(201, 201, "TRTN-REFA")
 orders = b.load_orders()
 check("order1 dibuat", len(orders) == 1)
 check("order1 awaiting_karuhun", orders[0].get("status") == "awaiting_karuhun", str(orders[0].get("status")))
 check("order1 token", orders[0].get("karuhun_token") == "tok-123")
 check("order1 nominal 10009", orders[0].get("karuhun_amount") == 10009, str(orders[0].get("karuhun_amount")))
 check("order1 TTL 900", orders[0].get("karuhun_expired_at") - orders[0].get("karuhun_created_at") == 900)
-b.handle_referral_code(202, 202, "REF-B")
+b.handle_referral_code(202, 202, "TRTN-REFB")
 orders = b.load_orders()
 check("order2 queued", orders[1].get("status") == "queued", str(orders[1].get("status")))
 check("order2 posisi 1", b.queue_position(orders[1]) == 1, str(b.queue_position(orders[1])))
@@ -168,7 +168,7 @@ check("order2 maju ke QRIS", o2.get("status") == "awaiting_karuhun", str(o2.get(
 check("order2 dikabari giliran", any("Giliran kamu tiba" in t for t in buyer_texts(202)))
 
 # 10 kedaluwarsa: order2 tidak bayar -> expired, order3 maju
-b.handle_referral_code(203, 203, "REF-C")
+b.handle_referral_code(203, 203, "TRTN-REFC")
 orders = b.load_orders()
 o2 = b.find_order(orders, orders[1]["order_id"])
 o2["karuhun_expired_at"] = int(time.time()) - 400  # lewat TTL+grace
@@ -235,11 +235,11 @@ check("qr image tanpa segno aman", b.karuhun_qr_image_local("", "T1") is None)
 
 # 16 pilihan jumlah 10/30 + nominal QRIS
 reset_data()
-o10, err = b.create_order(401, 401, "Q-10", 10)
+o10, err = b.create_order(401, 401, "TRTN-Q10", 10)
 check("order 10 harga 10000", err is None and o10.get("price") == 10000 and o10.get("quantity") == 10, str(err))
-o30, err = b.create_order(402, 402, "Q-30", 30)
+o30, err = b.create_order(402, 402, "TRTN-Q30", 30)
 check("order 30 harga 30000", err is None and o30.get("price") == 30000 and o30.get("quantity") == 30, str(err))
-o_bad, err_bad = b.create_order(403, 403, "Q-20", 20)
+o_bad, err_bad = b.create_order(403, 403, "TRTN-Q20", 20)
 check("jumlah 20 ditolak", o_bad is None and err_bad and "10 atau 30" in err_bad, str(err_bad))
 # QRIS order pertama (10) nominal 10000, lalu order 30 nominal 30000
 b.advance_queue()
@@ -254,18 +254,18 @@ check("QRIS 30 nominal 30000", CREATE_BODIES and CREATE_BODIES[-1].get("amount")
 # 17 slot tetap 5 walau campuran jumlah
 reset_data()
 for i, q in enumerate((10, 30, 10, 30, 30)):
-    o, err = b.create_order(500 + i, 500 + i, "MIX%d" % i, q)
+    o, err = b.create_order(500 + i, 500 + i, "TRTN-MIX%d" % i, q)
     check("slot campur buat %d (%d reff)" % (i, q), err is None, str(err))
 check("slot campur habis", b.slots_remaining() == 0)
-o6, err6 = b.create_order(599, 599, "MIX6", 30)
+o6, err6 = b.create_order(599, 599, "TRTN-MIX6", 30)
 check("slot campur ke-6 ditolak", o6 is None and err6 and "habis" in err6)
 
 # 18 progres order 30: 5/30 .. 25/30, selesai 30/30
 reset_data()
-b.handle_referral_code(601, 601, "P-30")
+b.handle_referral_code(601, 601, "TRTN-P30")
 # pilih qty 30 lewat callback dulu? handle_referral_code default 10; buat 30 langsung:
 reset_data()
-o30, _ = b.create_order(601, 601, "P-30", 30)
+o30, _ = b.create_order(601, 601, "TRTN-P30", 30)
 o30["status"] = "working"
 b.save_one_order(o30)
 for step in (5, 10, 15, 20, 25):
@@ -281,7 +281,7 @@ check("buyer dikabari 30/30", any("30/30" in t for t in buyer_texts(601)))
 kb = b.admin_keyboard()
 check("admin ada tombol jeda", any("Jeda layanan" in btn.get("text", "") for row in kb["inline_keyboard"] for btn in row))
 reset_data()
-o30, _ = b.create_order(602, 602, "P-30B", 30)
+o30, _ = b.create_order(602, 602, "TRTN-P30B", 30)
 o30["status"] = "working"
 b.save_one_order(o30)
 kb = b.admin_keyboard()
@@ -296,7 +296,7 @@ reset_data()
 b.handle_callback({"id": "cb1", "data": "qty:30",
                    "message": {"chat": {"id": 701}, "message_id": 1}})
 check("qty:30 minta kode 30 reff", any("30 reff" in t for t in buyer_texts(701)), str(buyer_texts(701)))
-b.handle_referral_code(701, 701, "CB-30")
+b.handle_referral_code(701, 701, "TRTN-CB30")
 o = b.load_orders()[0]
 check("callback order 30", o.get("quantity") == 30 and o.get("price") == 30000, str(o))
 
@@ -310,19 +310,19 @@ check("pause via admin", b.is_paused() is True)
 check("jeda tersimpan di file", os.path.exists(os.path.join(TMP, "paused.json")))
 check("start tampil jeda", "JEDA" in b.start_text() or "jeda" in b.start_text())
 check("admin tampil JEDA", "JEDA" in b.admin_text())
-o, err = b.create_order(801, 801, "JEDA-1", 10)
+o, err = b.create_order(801, 801, "TRTN-JEDA1", 10)
 check("order baru ditolak saat jeda", o is None and err and "jeda" in err.lower(), str(err))
 # order yang sudah ada tetap tersimpan, antrean tidak maju saat jeda
 b.set_paused(False)
-o1, _ = b.create_order(801, 801, "JEDA-1", 10)
+o1, _ = b.create_order(801, 801, "TRTN-JEDA1", 10)
 b.set_paused(True)
-o2, err2 = b.create_order(802, 802, "JEDA-2", 30)
+o2, err2 = b.create_order(802, 802, "TRTN-JEDA2", 30)
 check("order kedua ditolak saat jeda", o2 is None, str(err2))
 # buat order kedua manual (simulasi order masuk sebelum jeda) lalu cek advance tertahan
 orders = b.load_orders()
 o1["status"] = "queued"
 orders.append({"order_id": "TN-TEST-2", "buyer_chat_id": 802, "buyer_id": 802,
-               "referral_code": "JEDA-2", "quantity": 30, "price": 30000,
+               "referral_code": "TRTN-JEDA2", "quantity": 30, "price": 30000,
                "status": "queued", "progress": 0, "started": False,
                "created_at": int(time.time()) + 1, "karuhun_regen_count": 0})
 b.save_orders(orders)
@@ -353,6 +353,25 @@ SENT.clear()
 b.handle_callback({"id": "cb4", "data": "pause",
                    "message": {"chat": {"id": 999}, "message_id": 4}})
 check("pause bukan admin ditolak", b.is_paused() is False and any("Akses ditolak" in t for t in buyer_texts(999)))
+
+# 21 validasi kode referral harus diawali TRTN
+reset_data()
+o, err = b.create_order(901, 901, "TRTN1_EPYLE63BT", 10)
+check("TRTN contoh diterima", err is None and o is not None, str(err))
+o, err = b.create_order(902, 902, "trtn9_xyz123", 10)
+check("trtn kecil diterima", err is None and o is not None, str(err))
+o, err = b.create_order(903, 903, "ABC123", 10)
+check("bukan TRTN ditolak", o is None and err and "TRTN" in err, str(err))
+o, err = b.create_order(904, 904, "TRT123", 10)
+check("TRT saja ditolak", o is None and err and "TRTN" in err, str(err))
+o, err = b.create_order(905, 905, "XTRTN1_ABC", 10)
+check("TRTN di tengah ditolak", o is None and err and "TRTN" in err, str(err))
+check("slot tidak termakan kode ditolak", b.slots_remaining() == 3)
+check("layar kirim kode ada contoh", "TRTN1_EPYLE63BT" in (lambda: (SENT.clear(), b.ask_referral(906, 10), "".join(t for (_, t) in SENT)))()[2])
+SENT.clear()
+b.handle_referral_code(907, 907, "SALAHKODE")
+check("aljur kode salah ditolak sopan", any("TRTN" in t and "Cek lagi" in t for t in buyer_texts(907)), str(buyer_texts(907)))
+check("order tidak dibuat utk kode salah", len(b.load_orders()) == 2)
 
 print("\n%d PASS, %d FAIL (tmp %s)" % (PASS, FAIL, TMP))
 if FAILURES:
