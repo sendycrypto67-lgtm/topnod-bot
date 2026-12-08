@@ -474,39 +474,41 @@ def queue_text(order, orders=None):
 
 def create_order(chat_id, user_id, referral_code, quantity=10, orders=None):
     """Buat order baru. Balik (order, error). error None kalau sukses."""
-    code = (referral_code or "").strip()
-    if not code:
-        return None, "Kode referral tidak boleh kosong. Kirim kode referral TopNod kamu."
-    if not code.upper().startswith("TRTN"):
-        return None, ("Kode referral TopNod biasanya diawali TRTN "
-                      "(contoh: TRTN1_EPYLE63BT). Cek lagi kodenya, ya — "
-                      "kemungkinan salah ketik atau bukan kode referral TopNod.")
-    if len(code) > 100:
-        return None, "Kode referral terlalu panjang."
-    try:
-        quantity = int(quantity)
-    except Exception:
-        quantity = 10
-    if quantity not in QUANTITY_CHOICES:
-        return None, "Pilih jumlah 10 atau 30 reff."
-    if is_paused():
-        return None, "Layanan sedang jeda/istirahat. Coba lagi nanti, ya."
-    orders = load_orders() if orders is None else orders
-    if slots_remaining(orders) <= 0:
-        return None, "Slot hari ini sudah habis (5 order/hari). Coba lagi besok, ya."
-    today = orders_today(orders)
-    for o in today:
-        if o.get("status") in SLOT_STATUSES and (o.get("referral_code") or "").strip().lower() == code.lower():
-            return None, "Kode referral ini sudah dipakai order hari ini. 1 kode referral = 1 order per hari."
-    now = int(time.time())
-    order = {"order_id": next_order_id(orders), "buyer_chat_id": chat_id,
-             "buyer_id": user_id, "referral_code": code,
-             "quantity": quantity, "price": quantity * PRICE_PER_REF,
-             "status": "queued", "progress": 0, "started": False,
-             "created_at": now, "karuhun_regen_count": 0}
-    orders.append(order)
-    save_orders(orders)
-    return order, None
+    with DATA_LOCK:
+        code = (referral_code or "").strip()
+        if not code:
+            return None, "Kode referral tidak boleh kosong. Kirim kode referral TopNod kamu."
+        if not code.upper().startswith("TRTN"):
+            return None, ("Kode referral TopNod biasanya diawali TRTN "
+                          "(contoh: TRTN1_EPYLE63BT). Cek lagi kodenya, ya — "
+                          "kemungkinan salah ketik atau bukan kode referral TopNod.")
+        if len(code) > 100:
+            return None, "Kode referral terlalu panjang."
+        try:
+            quantity = int(quantity)
+        except Exception:
+            quantity = 10
+        if quantity not in QUANTITY_CHOICES:
+            return None, "Pilih jumlah 10 atau 30 reff."
+        if is_paused():
+            return None, "Layanan sedang jeda/istirahat. Coba lagi nanti, ya."
+        orders = load_orders() if orders is None else orders
+        if slots_remaining(orders) <= 0:
+            return None, "Slot hari ini sudah habis (5 order/hari). Coba lagi besok, ya."
+        today = orders_today(orders)
+        for o in today:
+            if o.get("status") in SLOT_STATUSES and (o.get("referral_code") or "").strip().lower() == code.lower():
+                return None, "Kode referral ini sudah dipakai order hari ini. 1 kode referral = 1 order per hari."
+        now = int(time.time())
+        order = {"order_id": next_order_id(orders), "buyer_chat_id": chat_id,
+                 "buyer_id": user_id, "referral_code": code,
+                 "quantity": quantity, "price": quantity * PRICE_PER_REF,
+                 "status": "queued", "progress": 0, "started": False,
+                 "created_at": now, "karuhun_regen_count": 0}
+        orders.append(order)
+        save_orders(orders)
+        return order, None
+
 
 def active_order(orders=None):
     """Order yang sedang dikerjakan/dibayar (paling awal)."""
@@ -572,23 +574,25 @@ def issue_qris(order):
 def advance_queue():
     """Kalau tidak ada order aktif, majukan order antrean paling depan ke QRIS.
     Saat jeda aktif, tidak ada QRIS baru yang diterbitkan."""
-    if is_paused():
+    with DATA_LOCK:
+        if is_paused():
+            return None
+        orders = load_orders()
+        if active_order(orders):
+            return None
+        queued = [o for o in orders if isinstance(o, dict) and o.get("status") == "queued"]
+        if not queued:
+            return None
+        queued.sort(key=lambda o: int(o.get("created_at") or 0))
+        nxt = queued[0]
+        # Jangan hammer Karuhun kalau create baru saja gagal (retry maks 1x/2 menit).
+        if int(nxt.get("karuhun_last_try_at") or 0) > int(time.time()) - 120:
+            return None
+        log("advance_queue: giliran %s" % nxt.get("order_id"))
+        if issue_qris(nxt):
+            return nxt
         return None
-    orders = load_orders()
-    if active_order(orders):
-        return None
-    queued = [o for o in orders if isinstance(o, dict) and o.get("status") == "queued"]
-    if not queued:
-        return None
-    queued.sort(key=lambda o: int(o.get("created_at") or 0))
-    nxt = queued[0]
-    # Jangan hammer Karuhun kalau create baru saja gagal (retry maks 1x/2 menit).
-    if int(nxt.get("karuhun_last_try_at") or 0) > int(time.time()) - 120:
-        return None
-    log("advance_queue: giliran %s" % nxt.get("order_id"))
-    if issue_qris(nxt):
-        return nxt
-    return None
+
 
 def karuhun_poll_once():
     """Satu putaran cek bayar order awaiting_karuhun. Cek bayar DULU,
