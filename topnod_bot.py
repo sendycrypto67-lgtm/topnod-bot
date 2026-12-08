@@ -42,7 +42,7 @@ POLL_TIMEOUT = 30
 RECONCILE_INTERVAL = 600
 WIB = 7 * 3600
 
-PRODUCT_NAME = "Open Jasa Reff Topnod (Topnod x USDC free Spin) dan (TopWin Predict)"
+PRODUCT_NAME = "Open Jasa Reff TopNod x USDC Spin"
 
 DATA_LOCK = threading.RLock()
 _LAST_HB = [0.0]
