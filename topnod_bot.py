@@ -28,6 +28,8 @@ OFFSET_FILE = os.path.join(BASE_DIR, "offset.json")
 HEARTBEAT_FILE = os.path.join(BASE_DIR, "heartbeat.json")
 USERS_FILE = os.path.join(BASE_DIR, "users.json")
 PAUSED_FILE = os.path.join(BASE_DIR, "paused.json")
+PAUSE_WAITERS_FILE = os.path.join(BASE_DIR, "pause_waiters.json")
+MAX_PAUSE_WAITERS = 500
 PID_FILE = os.path.join(BASE_DIR, "topnod_bot.pid")
 
 PRICE_PER_REF = 1000
@@ -176,6 +178,59 @@ def is_paused():
 
 def set_paused(value):
     _save_json(PAUSED_FILE, {"paused": bool(value), "at": int(time.time())})
+
+def load_pause_waiters():
+    """Daftar chat_id pembeli yang mencoba order saat layanan dijeda,
+    supaya dikabari begitu layanan buka lagi."""
+    data = _load_json_with_backup(PAUSE_WAITERS_FILE, [])
+    return [c for c in (data or []) if isinstance(c, int)]
+
+def save_pause_waiters(waiters):
+    _save_json(PAUSE_WAITERS_FILE, list(waiters))
+
+def add_pause_waiter(chat_id):
+    """Catat pembeli yang mencoba order saat jeda. Tanpa duplikat,
+    admin tidak dicatat, dibatasi MAX_PAUSE_WAITERS."""
+    if chat_id is None:
+        return False
+    try:
+        cid = int(chat_id)
+    except Exception:
+        return False
+    if cid == ADMIN_CHAT_ID:
+        return False
+    with DATA_LOCK:
+        waiters = load_pause_waiters()
+        if cid in waiters:
+            return False
+        if len(waiters) >= MAX_PAUSE_WAITERS:
+            return False
+        waiters.append(cid)
+        save_pause_waiters(waiters)
+        return True
+
+def notify_pause_waiters():
+    """Kirim kabar buka ke semua penunggu jeda, lalu hapus mereka
+    dari daftar (yang masuk selama pengiriman tetap tersimpan).
+    Kirim gagal per orang dilewati saja. Balik jumlah yang dikabari."""
+    waiters = load_pause_waiters()
+    if not waiters:
+        return 0
+    sent = 0
+    for cid in waiters:
+        try:
+            send_message(cid,
+                         "▶️ Layanan sudah buka lagi!\n\n"
+                         "Kamu tadi mencoba order saat layanan sedang jeda. "
+                         "Sekarang sudah bisa order lagi — tekan 🛒 Order untuk mulai.",
+                         reply_markup=start_keyboard())
+            sent += 1
+        except Exception:
+            pass
+    remaining = [c for c in load_pause_waiters() if c not in set(waiters)]
+    save_pause_waiters(remaining)
+    log("kabar buka ke %d penunggu jeda" % sent)
+    return sent
     return bool(value)
 
 def get_offset():
@@ -700,7 +755,8 @@ def info_text():
             "8. Estimasi pengerjaan 1-2 jam, hanya estimasi bukan janji pasti.\n"
             "9. Progres pengerjaan dilaporkan per 5 referral.\n"
             "10. Layanan bisa dijeda sementara saat admin istirahat; order "
-            "yang sudah masuk tetap aman dan lanjut setelah jeda dibuka.\n"
+            "yang sudah masuk tetap aman dan lanjut setelah jeda dibuka. "
+            "Pembeli yang mencoba order saat jeda akan dikabari begitu layanan buka lagi.\n"
             "11. Pembeli hanya diminta kode referral, tidak diminta data pribadi lain." % PRODUCT_NAME)
 
 def my_orders_text(chat_id):
@@ -779,8 +835,10 @@ def handle_admin(chat_id):
 
 def ask_quantity(chat_id):
     if is_paused():
+        add_pause_waiter(chat_id)
         send_message(chat_id,
-                     "⏸ Layanan sedang jeda/istirahat. Order baru belum bisa dibuat, coba lagi nanti, ya.",
+                     "⏸ Layanan sedang jeda/istirahat. Order baru belum bisa dibuat.\n\n"
+                     "Kamu akan dikabari begitu layanan buka lagi, jadi tidak perlu bolak-balik cek.",
                      reply_markup=start_keyboard())
         return
     send_message(chat_id,
@@ -927,7 +985,11 @@ def handle_callback(cb):
             send_message(chat_id, "⛔ Akses ditolak.")
             return
         set_paused(False)
-        send_message(chat_id, "▶️ Layanan dibuka lagi.")
+        notified = notify_pause_waiters()
+        if notified:
+            send_message(chat_id, "▶️ Layanan dibuka lagi. %d pembeli yang menunggu saat jeda sudah dikabari." % notified)
+        else:
+            send_message(chat_id, "▶️ Layanan dibuka lagi.")
         log("layanan dibuka admin")
         try:
             edit_message(chat_id, msg_id, admin_text(), reply_markup=admin_keyboard())
