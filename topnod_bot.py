@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """Bot Telegram @topnodreff_bot — Open Jasa Reff TopNod.
 
-Satu order = 1 kode referral milik pembeli, Rp10.000, Sendy
-mendaftarkan akun pakai kode itu (10 atau 30 reff). Stok 5 order/hari (WIB).
+Satu order = 1 kode referral milik pembeli, Rp1.000/reff.
+Admin mendaftarkan akun pakai kode itu (10 atau 30 reff). Stok 5 order/hari (WIB).
 Satu order dikerjakan sampai selesai, baru lanjut berikutnya;
 pembeli masuk antrean tanpa bayar, baru bayar saat gilirannya tiba.
 Bayar QRIS Otomatis Karuhun (ShopeePay). Stdlib saja, tanpa
@@ -100,16 +100,27 @@ def _load_json(path, default):
             return default
 
 def _load_json_with_backup(path, default):
-    data = _load_json(path, default)
-    if data is not default and data != default:
-        return data
+    """Muat JSON; pulih dari .bak HANYA kalau file utama gagal diparse
+    atau tipenya salah. Dict/list kosong yang valid ({}/[]) adalah
+    data sah (mis. users.json memang kosong kalau tidak ada yang
+    sedang isi kode) — bukan file rusak, jadi jangan beri peringatan
+    dan jangan sentuh .bak untuk kasus itu."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, type(default)):
+            return data
+    except FileNotFoundError:
+        return default
+    except Exception:
+        pass
     if not os.path.exists(path):
-        return data
+        return default
     bak = _load_json(path + ".bak", default)
     if bak is not None and bak is not default and isinstance(bak, type(default)):
         log("PERINGATAN %s rusak, pulih dari cadangan" % path)
         return bak
-    return data
+    return default
 
 def _save_json_raw(path, data):
     with DATA_LOCK:
@@ -648,7 +659,7 @@ def start_text():
             "⏱️ Estimasi pengerjaan: 1-2 jam\n"
             "   (estimasi saja, bukan janji pasti; kalau ada antrean, "
             "waktu tunggu antrean belum termasuk)%s\n\n"
-            "1 order = 1 kode referral kamu. Sendy daftarkan akun "
+            "1 order = 1 kode referral kamu. Admin akan daftarkan akun "
             "pakai kode itu, progres dilaporkan per 5." % (
                 PRODUCT_NAME, slots_remaining(), paused_note))
 
@@ -765,7 +776,7 @@ def ask_referral(chat_id, quantity):
     send_message(chat_id,
                  "🛒 Order %d reff — Rp%s\n\n"
                  "Kirim kode referral TopNod kamu (teks).\n"
-                 "Sendy daftarkan %d akun pakai kode itu, progres dilaporkan per 5.\n\n"
+                 "Admin akan daftarkan %d akun pakai kode itu, progres dilaporkan per 5.\n\n"
                  "Ketik /batal untuk batal." % (
                      quantity, "{:,}".format(quantity * PRICE_PER_REF).replace(",", "."),
                      quantity))
