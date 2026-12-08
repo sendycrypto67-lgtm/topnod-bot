@@ -1,0 +1,962 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Bot Telegram @topnodreff_bot — Open Jasa Reff TopNod.
+
+Satu order = 1 kode referral milik pembeli, Rp10.000, Sendy
+mendaftarkan 10 akun pakai kode itu. Stok 5 order/hari (WIB).
+Satu order dikerjakan sampai selesai, baru lanjut berikutnya;
+pembeli masuk antrean tanpa bayar, baru bayar saat gilirannya tiba.
+Bayar QRIS Otomatis Karuhun (ShopeePay). Stdlib saja, tanpa
+library telegram. Pola polling/Karuhun meniru bot GSuite.
+"""
+import fcntl
+import html
+import json
+import os
+import secrets
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+BASE_DIR = os.environ.get("TOPNOD_DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.path.join(BASE_DIR, "topnod_bot.log")
+ORDERS_FILE = os.path.join(BASE_DIR, "orders.json")
+OFFSET_FILE = os.path.join(BASE_DIR, "offset.json")
+HEARTBEAT_FILE = os.path.join(BASE_DIR, "heartbeat.json")
+USERS_FILE = os.path.join(BASE_DIR, "users.json")
+PID_FILE = os.path.join(BASE_DIR, "topnod_bot.pid")
+
+PRICE = 10000
+DAILY_SLOTS = 5
+REFERRALS_PER_ORDER = 10
+ADMIN_CHAT_ID = 581445854
+KARUHUN_BASE = "https://kqris.web.id"
+KARUHUN_PROVIDER = "shopee:shopee-1"
+KARUHUN_QRIS_TTL = 900
+PAYMENT_GRACE_SECONDS = 300
+POLL_TIMEOUT = 30
+RECONCILE_INTERVAL = 600
+WIB = 7 * 3600
+
+PRODUCT_NAME = "Open Jasa Reff Topnod (Topnod x USDC free Spin) dan (TopWin Predict)"
+
+DATA_LOCK = threading.RLock()
+_LAST_HB = [0.0]
+_GETUPDATES_LAST_OK = [0]
+_409_NOTIFIED = [False]
+
+# ---------------------------------------------------------------- config
+def _load_env():
+    cfg = {}
+    path = os.path.join(BASE_DIR, ".env")
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    return cfg
+
+CFG = _load_env()
+BOT_TOKEN = CFG.get("BOT_TOKEN", "")
+KARUHUN_API_KEY = CFG.get("KARUHUN_API_KEY", "")
+KARUHUN_PROVIDER = CFG.get("KARUHUN_PROVIDER", KARUHUN_PROVIDER) or KARUHUN_PROVIDER
+TG_BASE = "https://api.telegram.org/bot" + BOT_TOKEN
+
+# ---------------------------------------------------------------- util
+def log(msg):
+    line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + WIB)), msg)
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+def wib_today():
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + WIB))
+
+def wib_str(ts, fmt="%d %b %H:%M"):
+    return time.strftime(fmt, time.gmtime(ts + WIB))
+
+def _load_json(path, default):
+    with DATA_LOCK:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, type(default)) else default
+        except Exception:
+            return default
+
+def _load_json_with_backup(path, default):
+    data = _load_json(path, default)
+    if data is not default and data != default:
+        return data
+    if not os.path.exists(path):
+        return data
+    bak = _load_json(path + ".bak", default)
+    if bak is not None and bak is not default and isinstance(bak, type(default)):
+        log("PERINGATAN %s rusak, pulih dari cadangan" % path)
+        return bak
+    return data
+
+def _save_json_raw(path, data):
+    with DATA_LOCK:
+        tmp = "%s.tmp.%s.%s" % (path, os.getpid(), secrets.token_hex(4))
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(tmp, path)
+
+def _save_json(path, data):
+    _save_json_raw(path, data)
+    try:
+        _save_json_raw(path + ".bak", data)
+    except Exception:
+        pass
+
+def load_orders():
+    return _load_json_with_backup(ORDERS_FILE, [])
+
+def save_orders(orders):
+    _save_json(ORDERS_FILE, orders)
+
+def save_one_order(order):
+    orders = load_orders()
+    for i, o in enumerate(orders):
+        if isinstance(o, dict) and o.get("order_id") == order.get("order_id"):
+            orders[i] = order
+            save_orders(orders)
+            return True
+    orders.append(order)
+    save_orders(orders)
+    return True
+
+def find_order(orders, order_id):
+    for o in orders:
+        if isinstance(o, dict) and o.get("order_id") == order_id:
+            return o
+    return None
+
+def load_users():
+    return _load_json_with_backup(USERS_FILE, {})
+
+def save_users(users):
+    _save_json(USERS_FILE, users)
+
+def get_offset():
+    return int((_load_json(OFFSET_FILE, {}) or {}).get("offset") or 0)
+
+def set_offset(value):
+    _save_json(OFFSET_FILE, {"offset": int(value)})
+
+def write_heartbeat():
+    now = time.time()
+    mono = time.monotonic()
+    if mono - _LAST_HB[0] < 10:
+        return
+    _LAST_HB[0] = mono
+    try:
+        hb = {"ts": int(now), "pid": os.getpid(),
+              "time": wib_str(int(now), "%Y-%m-%d %H:%M:%S")}
+        if _GETUPDATES_LAST_OK[0] > 0:
+            hb["last_getupdates_ok"] = int(_GETUPDATES_LAST_OK[0])
+        _save_json(HEARTBEAT_FILE, hb)
+    except Exception:
+        pass
+
+def _heartbeat_loop():
+    while True:
+        try:
+            write_heartbeat()
+        except Exception:
+            pass
+        time.sleep(10)
+
+# ---------------------------------------------------------------- telegram
+def tg_call(method, params=None, timeout=30):
+    if not BOT_TOKEN:
+        return {"ok": False, "description": "BOT_TOKEN kosong"}
+    url = TG_BASE + "/" + method
+    data = json.dumps(params or {}).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode() or "{}")
+        except Exception:
+            return {"ok": False, "error_code": e.code, "description": str(e)}
+    except Exception as e:
+        return {"ok": False, "description": str(e)}
+
+def send_message(chat_id, text, reply_markup=None):
+    params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if reply_markup:
+        params["reply_markup"] = reply_markup
+    return tg_call("sendMessage", params)
+
+def answer_callback(callback_query_id, text=""):
+    return tg_call("answerCallbackQuery", {"callback_query_id": callback_query_id, "text": text})
+
+def edit_message(chat_id, message_id, text, reply_markup=None):
+    params = {"chat_id": chat_id, "message_id": message_id, "text": text,
+              "disable_web_page_preview": True}
+    if reply_markup:
+        params["reply_markup"] = reply_markup
+    return tg_call("editMessageText", params)
+
+def send_photo(chat_id, path, caption=None, reply_markup=None):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except Exception as e:
+        log("send_photo baca %s gagal: %s" % (path, e))
+        return {"ok": False, "description": str(e)}
+    import mimetypes, uuid
+    boundary = uuid.uuid4().hex
+    parts = []
+    def field(name, value):
+        parts.append(("--" + boundary).encode())
+        parts.append(("Content-Disposition: form-data; name=\"%s\"" % name).encode())
+        parts.append(b"")
+        parts.append(value if isinstance(value, bytes) else str(value).encode())
+    field("chat_id", chat_id)
+    parts.append(("--" + boundary).encode())
+    parts.append(("Content-Disposition: form-data; name=\"photo\"; filename=\"%s\"" % os.path.basename(path)).encode())
+    parts.append(("Content-Type: %s" % (mimetypes.guess_type(path)[0] or "image/png")).encode())
+    parts.append(b"")
+    parts.append(data)
+    if caption:
+        field("caption", caption)
+    if reply_markup:
+        field("reply_markup", json.dumps(reply_markup))
+    parts.append(("--" + boundary + "--").encode())
+    parts.append(b"")
+    body = b"\r\n".join(parts)
+    url = TG_BASE + "/sendPhoto"
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode() or "{}")
+        except Exception:
+            return {"ok": False, "error_code": e.code, "description": str(e)}
+    except Exception as e:
+        return {"ok": False, "description": str(e)}
+
+def url_keyboard(rows):
+    """rows: list of (text, url) atau (text, callback_data). URL diawali http."""
+    kb = []
+    for row in rows:
+        line = []
+        for (t, c) in row:
+            if c.startswith("http"):
+                line.append({"text": t, "url": c})
+            else:
+                line.append({"text": t, "callback_data": c})
+        kb.append(line)
+    return {"inline_keyboard": kb}
+
+# ---------------------------------------------------------------- karuhun
+_PAID_VALUES = ("paid", "berhasil", "success", "successful", "completed", "settled", "1")
+_UNPAID_VALUES = ("pending", "unpaid", "expired", "failed", "cancelled", "cancel", "0")
+
+def karuhun_request(method, path, body=None, timeout=30, extra_headers=None):
+    if not KARUHUN_API_KEY:
+        return {"ok": False, "error": "Karuhun belum dikonfigurasi di .env"}
+    url = KARUHUN_BASE + path
+    data = None
+    if body is not None:
+        data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("x-api-key", KARUHUN_API_KEY)
+    if extra_headers:
+        for k, v in extra_headers.items():
+            req.add_header(k, v)
+    req.add_header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.loads(e.read().decode() or "{}")
+        except Exception:
+            payload = {}
+        return {"ok": False, "error": "karuhun HTTP %s: %s" % (e.code, payload)}
+    except Exception as e:
+        return {"ok": False, "error": "karuhun request gagal: %s" % e}
+    if isinstance(payload, dict):
+        if payload.get("success") is False:
+            return {"ok": False, "error": "karuhun: %s" % (payload.get("message") or payload.get("error") or "success=false")}
+        if payload.get("error"):
+            return {"ok": False, "error": "karuhun: %s" % payload.get("error")}
+    return {"ok": True, "json": payload}
+
+def karuhun_create_transaction(order):
+    body = {"amount": PRICE, "provider": KARUHUN_PROVIDER,
+            "description": "Order %s" % order.get("order_id")}
+    regen_n = int(order.get("karuhun_regen_count") or 0)
+    idem = "%s-regen-%s" % (order.get("order_id"), regen_n) if regen_n > 0 else order.get("order_id")
+    return karuhun_request("POST", "/v1/transaction", body,
+                           extra_headers={"Idempotency-Key": idem})
+
+def karuhun_check_payment(token, timeout=10):
+    return karuhun_request("POST", "/v1/payment/check", {"token": token, "wait": False}, timeout=timeout)
+
+def gateway_payment_state(payload):
+    """Balik (state, transaction_id): paid / unpaid / unknown."""
+    if not isinstance(payload, dict):
+        return "unknown", None
+    dicts = [payload]
+    inner = payload.get("data")
+    if isinstance(inner, dict):
+        dicts.append(inner)
+    for d in list(dicts):
+        tx = d.get("transaction")
+        if isinstance(tx, dict):
+            dicts.append(tx)
+    txid = None
+    for d in dicts:
+        txid = d.get("transactionId") or d.get("transaction_id") or d.get("trxId") or d.get("trx_id")
+        if txid:
+            break
+    paid_flag = None
+    for d in dicts:
+        if d.get("paid") is not None:
+            paid_flag = d.get("paid")
+            break
+    for key in ("status", "Status", "payment_status", "PaymentStatus", "TrxStatus", "trxStatus"):
+        v = None
+        for d in dicts:
+            if d.get(key) is not None:
+                v = d.get(key)
+                break
+        if v is None:
+            continue
+        s = str(v).strip().lower()
+        if s in _PAID_VALUES:
+            return "paid", txid
+        if s in _UNPAID_VALUES:
+            return "unpaid", None
+        log("gateway status tidak dikenal: %s=%r" % (key, v))
+        return "unknown", None
+    if paid_flag is True:
+        return "paid", txid
+    if paid_flag is False:
+        return "unpaid", None
+    return "unknown", None
+
+def karuhun_check_any_paid(order, timeout=10):
+    """Cek token aktif order. Balik (state, txid, paid_amount)."""
+    token = order.get("karuhun_token")
+    if not token:
+        return "unknown", None, None
+    res = karuhun_check_payment(token, timeout=timeout)
+    if not res.get("ok"):
+        return "unknown", None, None
+    state, txid = gateway_payment_state(res.get("json") or {})
+    amt = None
+    if state == "paid":
+        amt = order.get("karuhun_amount")
+    return state, txid, (int(amt) if amt else None)
+
+def karuhun_qr_image_local(qr_str, order_id):
+    if not qr_str:
+        return None
+    try:
+        import segno
+    except ImportError:
+        log("segno belum terpasang, gambar QR Karuhun tidak bisa dibuat")
+        return None
+    try:
+        path = os.path.join(tempfile.gettempdir(), "topnod_qr_%s.png" % order_id)
+        segno.make(qr_str, error="m").save(path, scale=8, border=2)
+        return path
+    except Exception as e:
+        log("karuhun buat QR lokal %s gagal: %s" % (order_id, e))
+        return None
+
+def karuhun_tx_fields(payload):
+    """Ambil QrString + token dari respons create transaction."""
+    if not isinstance(payload, dict):
+        return None, None
+    dicts = [payload]
+    for k in ("data", "transaction"):
+        if isinstance(payload.get(k), dict):
+            dicts.append(payload[k])
+    qr = token = None
+    for d in dicts:
+        qr = qr or d.get("QrString") or d.get("qrString") or d.get("qr_string") or d.get("qris_string")
+        token = token or d.get("token") or d.get("transactionId") or d.get("transaction_id")
+    return qr, token
+
+# ---------------------------------------------------------------- orders
+ACTIVE_STATUSES = ("queued", "awaiting_karuhun", "working")
+SLOT_STATUSES = ("queued", "awaiting_karuhun", "working", "done")
+
+def orders_today(orders=None):
+    today = wib_today()
+    out = []
+    for o in (orders if orders is not None else load_orders()):
+        if not isinstance(o, dict):
+            continue
+        if time.strftime("%Y-%m-%d", time.gmtime(int(o.get("created_at") or 0) + WIB)) == today:
+            out.append(o)
+    return out
+
+def slots_remaining(orders=None):
+    used = sum(1 for o in orders_today(orders) if o.get("status") in SLOT_STATUSES)
+    return max(0, DAILY_SLOTS - used)
+
+def next_order_id(orders=None):
+    today = wib_today()
+    n = 1
+    for o in orders_today(orders):
+        n += 1
+    return "TN-%s-%03d" % (today.replace("-", ""), n)
+
+def queue_position(order, orders=None):
+    """Posisi antrean: 0 = sedang dikerjakan / giliran bayar, 1 = antrean #1, dst."""
+    act = [o for o in (orders if orders is not None else load_orders())
+           if isinstance(o, dict) and o.get("status") in ACTIVE_STATUSES]
+    act.sort(key=lambda o: int(o.get("created_at") or 0))
+    for i, o in enumerate(act):
+        if o.get("order_id") == order.get("order_id"):
+            return i
+    return -1
+
+def queue_text(order, orders=None):
+    pos = queue_position(order, orders)
+    if pos <= 0:
+        return "Sedang dikerjakan."
+    return "Sedang mengerjakan orderan lain, antrean #%d." % pos
+
+def create_order(chat_id, user_id, referral_code, orders=None):
+    """Buat order baru. Balik (order, error). error None kalau sukses."""
+    code = (referral_code or "").strip()
+    if not code:
+        return None, "Kode referral tidak boleh kosong. Kirim kode referral TopNod kamu."
+    if len(code) > 100:
+        return None, "Kode referral terlalu panjang."
+    orders = load_orders() if orders is None else orders
+    if slots_remaining(orders) <= 0:
+        return None, "Slot hari ini sudah habis (5 order/hari). Coba lagi besok, ya."
+    today = orders_today(orders)
+    for o in today:
+        if o.get("status") in SLOT_STATUSES and (o.get("referral_code") or "").strip().lower() == code.lower():
+            return None, "Kode referral ini sudah dipakai order hari ini. 1 kode referral = 1 order per hari."
+    now = int(time.time())
+    order = {"order_id": next_order_id(orders), "buyer_chat_id": chat_id,
+             "buyer_id": user_id, "referral_code": code, "price": PRICE,
+             "status": "queued", "progress": 0, "started": False,
+             "created_at": now, "karuhun_regen_count": 0}
+    orders.append(order)
+    save_orders(orders)
+    return order, None
+
+def active_order(orders=None):
+    """Order yang sedang dikerjakan/dibayar (paling awal)."""
+    act = [o for o in (orders if orders is not None else load_orders())
+           if isinstance(o, dict) and o.get("status") in ("awaiting_karuhun", "working")]
+    if not act:
+        return None
+    act.sort(key=lambda o: int(o.get("created_at") or 0))
+    return act[0]
+
+def issue_qris(order):
+    """Buat QRIS Karuhun untuk order yang gilirannya tiba. Balik True kalau QRIS terkirim."""
+    now0 = int(time.time())
+    order["karuhun_last_try_at"] = now0
+    res = karuhun_create_transaction(order)
+    if not res.get("ok"):
+        save_one_order(order)
+        log("karuhun create %s gagal: %s" % (order.get("order_id"), res.get("error")))
+        send_message(ADMIN_CHAT_ID, "⚠️ QRIS order %s gagal dibuat: %s. Cek Karuhun, lalu order tetap di antrean." % (order.get("order_id"), res.get("error")))
+        return False
+    payload = res.get("json") or {}
+    qr_str, token = karuhun_tx_fields(payload)
+    if not qr_str or not token:
+        log("karuhun create %s respons tanpa QrString/token: %s" % (order.get("order_id"), payload))
+        send_message(ADMIN_CHAT_ID, "⚠️ QRIS order %s gagal: respons Karuhun tanpa QR/token." % order.get("order_id"))
+        return False
+    amount = None
+    for d in (payload, payload.get("data") if isinstance(payload.get("data"), dict) else {}):
+        if d.get("amount"):
+            try:
+                amount = int(d.get("amount"))
+            except Exception:
+                pass
+    now = int(time.time())
+    order["karuhun_token"] = token
+    order["karuhun_amount"] = amount or PRICE
+    order["karuhun_created_at"] = now
+    order["karuhun_expired_at"] = now + KARUHUN_QRIS_TTL
+    order["status"] = "awaiting_karuhun"
+    save_one_order(order)
+    caption = ("💳 Giliran kamu tiba, silakan bayar\n\n"
+               "Order: %s\n"
+               "Kode referral: %s\n"
+               "Total bayar: Rp%s\n\n"
+               "Scan QRIS di bawah ini. QRIS berlaku 15 menit.\n"
+               "Bayar dengan nominal yang TEPAT (termasuk kode uniknya).\n"
+               "Setelah bayar, bot mengecek otomatis." % (
+                   order.get("order_id"), html.escape(order.get("referral_code") or ""),
+                   "{:,}".format(order["karuhun_amount"]).replace(",", ".")))
+    path = karuhun_qr_image_local(qr_str, order.get("order_id"))
+    if path:
+        send_photo(order.get("buyer_chat_id"), path, caption=caption)
+    else:
+        send_message(order.get("buyer_chat_id"), caption + "\n\nQRIS gagal dibuat, hubungi admin.")
+    log("QRIS diterbitkan %s (Rp%s)" % (order.get("order_id"), order["karuhun_amount"]))
+    return True
+
+def advance_queue():
+    """Kalau tidak ada order aktif, majukan order antrean paling depan ke QRIS."""
+    orders = load_orders()
+    if active_order(orders):
+        return None
+    queued = [o for o in orders if isinstance(o, dict) and o.get("status") == "queued"]
+    if not queued:
+        return None
+    queued.sort(key=lambda o: int(o.get("created_at") or 0))
+    nxt = queued[0]
+    # Jangan hammer Karuhun kalau create baru saja gagal (retry maks 1x/2 menit).
+    if int(nxt.get("karuhun_last_try_at") or 0) > int(time.time()) - 120:
+        return None
+    log("advance_queue: giliran %s" % nxt.get("order_id"))
+    if issue_qris(nxt):
+        return nxt
+    return None
+
+def karuhun_poll_once():
+    """Satu putaran cek bayar order awaiting_karuhun. Cek bayar DULU,
+    baru kedaluwarsa; kalau cek tidak bisa dibaca (unknown), jangan
+    kedaluwarsakan."""
+    orders = load_orders()
+    now = int(time.time())
+    for o in list(orders):
+        try:
+            if not isinstance(o, dict) or o.get("status") != "awaiting_karuhun":
+                continue
+            state, txid, paid_amt = karuhun_check_any_paid(o)
+            if state == "paid":
+                fresh = find_order(load_orders(), o["order_id"])
+                if not fresh or fresh.get("status") != "awaiting_karuhun":
+                    continue
+                o = fresh
+                o["status"] = "working"
+                o["paid_at"] = now
+                if txid:
+                    o["karuhun_transaction_id"] = txid
+                if paid_amt:
+                    o["karuhun_paid_amount"] = paid_amt
+                save_one_order(o)
+                send_message(o["buyer_chat_id"],
+                             "✅ Pembayaran order %s terdeteksi (Rp%s). Pengerjaan segera dimulai, estimasi 1-2 jam." % (
+                                 o["order_id"], "{:,}".format(paid_amt or PRICE).replace(",", ".")))
+                send_message(ADMIN_CHAT_ID,
+                             "💰 Order %s sudah dibayar (Rp%s). Kode referral: %s. Tekan ▶️ Mulai kerjakan kalau sudah mulai." % (
+                                 o["order_id"], "{:,}".format(paid_amt or PRICE).replace(",", "."),
+                                 o.get("referral_code") or "-"))
+                log("karuhun poll %s terbayar" % o["order_id"])
+                continue
+            if state == "unknown":
+                log("karuhun poll %s: cek bayar tidak bisa dibaca, tunda kedaluwarsa" % o["order_id"])
+                continue
+            exp = int(o.get("karuhun_expired_at") or (int(o.get("created_at") or 0) + KARUHUN_QRIS_TTL))
+            if now >= exp + PAYMENT_GRACE_SECONDS:
+                fresh = find_order(load_orders(), o["order_id"])
+                if not fresh or fresh.get("status") != "awaiting_karuhun":
+                    continue
+                o = fresh
+                o["status"] = "expired_karuhun"
+                save_one_order(o)
+                send_message(o["buyer_chat_id"],
+                             "⏰ QRIS order %s sudah kedaluwarsa (15 menit) dan belum dibayar. Order ditutup. Silakan order lagi kalau slot masih ada." % o["order_id"])
+                send_message(ADMIN_CHAT_ID, "⏰ Order %s kedaluwarsa (tidak dibayar)." % o["order_id"])
+                log("karuhun poll %s kedaluwarsa" % o["order_id"])
+                advance_queue()
+        except Exception as e:
+            log("karuhun poll error: %s" % e)
+
+def karuhun_reconcile_once():
+    """Reconcile berkala: jalankan poll sekali lagi (cek bayar ulang
+    order awaiting_karuhun). Dipisah supaya intervalnya beda."""
+    karuhun_poll_once()
+
+# ---------------------------------------------------------------- teks
+def start_text():
+    return ("🎡 Open Jasa Reff Topnod\n\n"
+            "%s\n\n"
+            "💰 Harga: Rp10.000/order\n"
+            "🎟️ Sisa slot hari ini: %d dari 5\n"
+            "⏱️ Estimasi pengerjaan: 1-2 jam\n"
+            "   (estimasi saja, bukan janji pasti; kalau ada antrean, "
+            "waktu tunggu antrean belum termasuk)\n\n"
+            "1 order = 1 kode referral kamu. Sendy daftarkan 10 akun "
+            "pakai kode itu, progres dilaporkan 5/10 lalu 10/10." % (
+                PRODUCT_NAME, slots_remaining()))
+
+def start_keyboard():
+    return url_keyboard([
+        [("🛒 Order", "order")],
+        [("ℹ️ Info", "info"), ("👤 Akun Saya", "akun")],
+    ])
+
+def info_text():
+    return ("ℹ️ Info — Open Jasa Reff Topnod\n\n"
+            "%s\n\n"
+            "💰 Rp10.000/order, 1 order = 1 kode referral.\n"
+            "🎟️ Stok 5 order/hari, 1 kode referral = 1 order/hari, reset besok.\n"
+            "⏱️ Estimasi pengerjaan 1-2 jam (estimasi saja, bukan janji pasti).\n"
+            "📋 Antrean: satu order dikerjakan sampai selesai, baru lanjut "
+            "berikutnya. Kalau ada order lain sedang dikerjakan, kamu masuk "
+            "antrean tanpa bayar dulu, baru bayar saat giliranmu tiba.\n"
+            "💳 Bayar pakai QRIS otomatis (ShopeePay).\n\n"
+            "Cara order: tekan 🛒 Order, lalu kirim kode referral TopNod kamu." % PRODUCT_NAME)
+
+def my_orders_text(chat_id):
+    mine = [o for o in load_orders() if o.get("buyer_chat_id") == chat_id]
+    mine.sort(key=lambda o: int(o.get("created_at") or 0), reverse=True)
+    if not mine:
+        return "👤 Akun Saya\n\nBelum ada order. Tekan 🛒 Order untuk mulai."
+    lines = ["👤 Akun Saya — riwayat order:\n"]
+    labels = {"queued": "⏳ Antrean", "awaiting_karuhun": "💳 Menunggu bayar",
+              "working": "🔧 Dikerjakan", "done": "✅ Selesai",
+              "expired_karuhun": "⏰ Kedaluwarsa", "refunded": "↩️ Dibatalkan/refund",
+              "cancelled": "❌ Batal"}
+    for o in mine[:10]:
+        lines.append("%s — %s — %s/10 — %s" % (
+            o.get("order_id"), labels.get(o.get("status"), o.get("status")),
+            o.get("progress") or 0, html.escape(o.get("referral_code") or "")))
+    return "\n".join(lines)
+
+def admin_text():
+    orders = orders_today()
+    lines = ["🛠 Panel Admin — TopNod\n",
+             "Sisa slot hari ini: %d dari 5\n" % slots_remaining(orders)]
+    act = [o for o in orders if o.get("status") in ACTIVE_STATUSES]
+    act.sort(key=lambda o: int(o.get("created_at") or 0))
+    if not act:
+        lines.append("Tidak ada order aktif hari ini.")
+    for i, o in enumerate(act):
+        pos = "▶️ sedang dikerjakan/dibayar" if i == 0 else "⏳ antrean #%d" % i
+        lines.append("\n%s — %s — %s" % (o.get("order_id"), o.get("status"), pos))
+        lines.append("Kode: %s | Progres: %s/10 | Rp%s" % (
+            o.get("referral_code") or "-", o.get("progress") or 0,
+            "{:,}".format(o.get("karuhun_paid_amount") or o.get("price") or PRICE).replace(",", ".")))
+    done = [o for o in orders if o.get("status") == "done"]
+    if done:
+        lines.append("\n✅ Selesai hari ini: %d order" % len(done))
+    return "\n".join(lines)
+
+def admin_keyboard():
+    orders = orders_today()
+    act = [o for o in orders if o.get("status") in ACTIVE_STATUSES]
+    act.sort(key=lambda o: int(o.get("created_at") or 0))
+    rows = []
+    for o in act:
+        oid = o.get("order_id")
+        rows.append([("▶️ Mulai %s" % oid, "mulai:%s" % oid)])
+        rows.append([("📈 Progres 5/10 %s" % oid, "prog5:%s" % oid),
+                     ("✅ Selesai %s" % oid, "done:%s" % oid)])
+        rows.append([("↩️ Refund %s" % oid, "refund:%s" % oid)])
+    rows.append([("🔄 Refresh", "admin")])
+    return url_keyboard(rows)
+
+# ---------------------------------------------------------------- handler
+def handle_start(chat_id):
+    send_message(chat_id, start_text(), reply_markup=start_keyboard())
+
+def handle_info(chat_id):
+    send_message(chat_id, info_text(), reply_markup=start_keyboard())
+
+def handle_akun(chat_id):
+    send_message(chat_id, my_orders_text(chat_id), reply_markup=start_keyboard())
+
+def handle_admin(chat_id):
+    if chat_id != ADMIN_CHAT_ID:
+        send_message(chat_id, "⛔ Akses ditolak. Panel ini hanya untuk admin.")
+        return
+    send_message(chat_id, admin_text(), reply_markup=admin_keyboard())
+
+def ask_referral(chat_id):
+    users = load_users()
+    users[str(chat_id)] = {"awaiting_code": True}
+    save_users(users)
+    send_message(chat_id,
+                 "🛒 Order — Open Jasa Reff Topnod\n\n"
+                 "Kirim kode referral TopNod kamu (teks).\n"
+                 "Harga Rp10.000/order, 1 kode = 1 order, 10 akun didaftarkan pakai kode itu.\n\n"
+                 "Ketik /batal untuk batal.")
+
+def handle_referral_code(chat_id, user_id, code):
+    users = load_users()
+    users.pop(str(chat_id), None)
+    save_users(users)
+    order, err = create_order(chat_id, user_id, code)
+    if err:
+        send_message(chat_id, "❌ %s" % err, reply_markup=start_keyboard())
+        return
+    pos = queue_position(order)
+    if pos <= 0 and order.get("status") == "queued":
+        # Tidak ada order aktif: langsung giliran, terbitkan QRIS.
+        if not active_order():
+            if issue_qris(order):
+                return
+            send_message(chat_id, "✅ Order %s diterima. QRIS gagal dibuat, admin akan cek. Kode: %s" % (
+                order.get("order_id"), order.get("referral_code")))
+            return
+    if pos <= 0:
+        text = ("✅ Order %s diterima.\nKode referral: %s\n\n%s" % (
+            order.get("order_id"), order.get("referral_code"), queue_text(order)))
+    else:
+        text = ("✅ Order %s diterima.\nKode referral: %s\n\n%s\n"
+                "Kamu belum perlu bayar. Bot kabari saat giliranmu tiba." % (
+                    order.get("order_id"), order.get("referral_code"), queue_text(order)))
+    send_message(chat_id, text, reply_markup=start_keyboard())
+    send_message(ADMIN_CHAT_ID, "🆕 Order baru %s — kode %s — %s" % (
+        order.get("order_id"), order.get("referral_code"), queue_text(order)))
+
+def admin_action(action, order_id, chat_id):
+    orders = load_orders()
+    o = find_order(orders, order_id)
+    if not o:
+        send_message(chat_id, "Order %s tidak ditemukan." % order_id)
+        return
+    buyer = o.get("buyer_chat_id")
+    if action == "mulai":
+        if o.get("status") != "working":
+            send_message(chat_id, "Order %s belum dibayar / bukan status dikerjakan." % order_id)
+            return
+        o["started"] = True
+        save_one_order(o)
+        send_message(buyer, "🔧 Pengerjaan order %s dimulai. Progres dilaporkan 5/10 lalu 10/10." % order_id)
+        send_message(chat_id, "▶️ Pengerjaan %s dimulai, pembeli sudah dikabari." % order_id)
+    elif action == "prog5":
+        if o.get("status") != "working":
+            send_message(chat_id, "Order %s bukan status dikerjakan." % order_id)
+            return
+        o["progress"] = 5
+        save_one_order(o)
+        send_message(buyer, "📈 Progres order %s: 5/10 akun sudah didaftarkan. Lanjut ke 10/10." % order_id)
+        send_message(chat_id, "📈 Progres %s jadi 5/10." % order_id)
+    elif action == "done":
+        if o.get("status") != "working":
+            send_message(chat_id, "Order %s bukan status dikerjakan." % order_id)
+            return
+        o["progress"] = REFERRALS_PER_ORDER
+        o["status"] = "done"
+        o["done_at"] = int(time.time())
+        save_one_order(o)
+        send_message(buyer, "✅ Selesai! Order %s: 10/10 akun sudah didaftarkan pakai kode referral kamu. Terima kasih! 🎉" % order_id)
+        send_message(chat_id, "✅ Order %s selesai (10/10)." % order_id)
+        log("order %s selesai" % order_id)
+        advance_queue()
+    elif action == "refund":
+        if o.get("status") not in ACTIVE_STATUSES:
+            send_message(chat_id, "Order %s sudah tidak aktif, tidak bisa refund." % order_id)
+            return
+        o["status"] = "refunded"
+        save_one_order(o)
+        send_message(buyer, "↩️ Order %s dibatalkan dan dana dikembalikan admin. Terima kasih atas pengertiannya." % order_id)
+        send_message(chat_id, "↩️ Order %s ditandai refunded, pembeli sudah dikabari." % order_id)
+        log("order %s refunded (admin)" % order_id)
+        advance_queue()
+
+def handle_callback(cb):
+    data = cb.get("data") or ""
+    chat_id = (cb.get("message") or {}).get("chat", {}).get("id")
+    msg_id = (cb.get("message") or {}).get("message_id")
+    cq_id = cb.get("id")
+    if chat_id is None:
+        return
+    answer_callback(cq_id)
+    if data == "order":
+        ask_referral(chat_id)
+    elif data == "info":
+        edit_message(chat_id, msg_id, info_text(), reply_markup=start_keyboard())
+    elif data == "akun":
+        edit_message(chat_id, msg_id, my_orders_text(chat_id), reply_markup=start_keyboard())
+    elif data == "admin":
+        if chat_id != ADMIN_CHAT_ID:
+            send_message(chat_id, "⛔ Akses ditolak. Panel ini hanya untuk admin.")
+            return
+        edit_message(chat_id, msg_id, admin_text(), reply_markup=admin_keyboard())
+    elif ":" in data:
+        action, oid = data.split(":", 1)
+        if action in ("mulai", "prog5", "done", "refund"):
+            if chat_id != ADMIN_CHAT_ID:
+                send_message(chat_id, "⛔ Akses ditolak.")
+                return
+            admin_action(action, oid, chat_id)
+            try:
+                edit_message(chat_id, msg_id, admin_text(), reply_markup=admin_keyboard())
+            except Exception:
+                pass
+
+def handle_message(msg):
+    chat = msg.get("chat") or {}
+    chat_id = chat.get("id")
+    user_id = (msg.get("from") or {}).get("id") or chat_id
+    text = (msg.get("text") or "").strip()
+    if chat_id is None:
+        return
+    if text.startswith("/start"):
+        users = load_users()
+        users.pop(str(chat_id), None)
+        save_users(users)
+        handle_start(chat_id)
+        return
+    if text.startswith("/info"):
+        handle_info(chat_id)
+        return
+    if text.startswith("/admin"):
+        handle_admin(chat_id)
+        return
+    if text.startswith("/batal"):
+        users = load_users()
+        users.pop(str(chat_id), None)
+        save_users(users)
+        send_message(chat_id, "Order dibatalkan. Tekan 🛒 Order kalau mau mulai lagi.", reply_markup=start_keyboard())
+        return
+    users = load_users()
+    if (users.get(str(chat_id)) or {}).get("awaiting_code"):
+        handle_referral_code(chat_id, user_id, text)
+        return
+    send_message(chat_id, "Tekan /start untuk menu utama.", reply_markup=start_keyboard())
+
+def handle_update(update):
+    if "callback_query" in update:
+        handle_callback(update["callback_query"])
+    elif "message" in update:
+        handle_message(update["message"])
+
+def process_updates_result(res):
+    """Balik False kalau polling harus berhenti (409 bentrok)."""
+    if isinstance(res, dict) and res.get("error_code") == 409:
+        if not _409_NOTIFIED[0]:
+            _409_NOTIFIED[0] = True
+            try:
+                send_message(ADMIN_CHAT_ID, "⚠️ Bot TopNod: getUpdates 409 — ada bot lain dengan token yang sama. Bot berhenti, systemd akan restart.")
+            except Exception:
+                pass
+        log("getUpdates 409, berhenti polling")
+        return False
+    return True
+
+def _acquire_single_instance():
+    try:
+        f = open(PID_FILE, "w")
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        f.write(str(os.getpid()))
+        f.flush()
+        _acquire_single_instance._f = f
+        return True
+    except Exception:
+        return False
+
+def main():
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        if hasattr(sys.stderr, "reconfigure"):
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    if len(sys.argv) > 1 and sys.argv[1] == "--test-config":
+        print("BOT_TOKEN: %s" % ("ADA" if BOT_TOKEN else "KOSONG"))
+        print("KARUHUN_API_KEY: %s" % ("ADA" if KARUHUN_API_KEY else "KOSONG"))
+        print("KARUHUN_PROVIDER: %s" % KARUHUN_PROVIDER)
+        print("ADMIN_CHAT_ID: %s" % ADMIN_CHAT_ID)
+        return 0
+    if not BOT_TOKEN:
+        print("BOT_TOKEN belum diisi di .env.")
+        return 2
+    if not KARUHUN_API_KEY:
+        print("KARUHUN_API_KEY belum diisi di .env.")
+        return 2
+    if not _acquire_single_instance():
+        print("Bot sudah jalan (file %s terkunci)." % PID_FILE)
+        return 2
+    res = tg_call("setMyCommands", {"commands": [
+        {"command": "start", "description": "Menu utama dan order TopNod"},
+        {"command": "info", "description": "Tentang layanan & informasi"},
+        {"command": "admin", "description": "Panel admin"},
+    ]})
+    if res.get("ok"):
+        res2 = tg_call("setMyCommands", {"commands": [
+            {"command": "start", "description": "Menu utama dan order TopNod"},
+            {"command": "info", "description": "Tentang layanan & informasi"},
+            {"command": "admin", "description": "Panel admin"},
+        ], "scope": {"type": "all_private_chats"}})
+        if res2.get("ok"):
+            tg_call("setChatMenuButton", {"menu_button": {"type": "commands"}})
+            log("setMyCommands OK: /start, /info, /admin")
+        else:
+            log("setMyCommands default OK, all_private_chats gagal: %s" % res2.get("description"))
+    else:
+        log("FAIL setMyCommands: %s" % res.get("description"))
+    log("topnod-bot mulai, admin=%s, karuhun provider=%s" % (ADMIN_CHAT_ID, KARUHUN_PROVIDER))
+    threading.Thread(target=_heartbeat_loop, daemon=True, name="heartbeat").start()
+    last_reconcile = 0
+    while True:
+        try:
+            write_heartbeat()
+            res = tg_call("getUpdates", {"offset": get_offset(), "timeout": POLL_TIMEOUT}, timeout=POLL_TIMEOUT + 10)
+            if isinstance(res, dict) and res.get("ok"):
+                _GETUPDATES_LAST_OK[0] = int(time.time())
+                for upd in res.get("result") or []:
+                    try:
+                        handle_update(upd)
+                    except Exception as e:
+                        log("handle_update gagal: %s" % e)
+                    try:
+                        set_offset(int(upd.get("update_id") or 0) + 1)
+                    except Exception:
+                        pass
+            else:
+                if not process_updates_result(res):
+                    return 3
+                log("getUpdates gagal: %s" % (res or {}).get("description"))
+                time.sleep(5)
+            karuhun_poll_once()
+            try:
+                advance_queue()
+            except Exception as e:
+                log("advance_queue gagal: %s" % e)
+            now = int(time.time())
+            if now - last_reconcile >= RECONCILE_INTERVAL:
+                last_reconcile = now
+                try:
+                    karuhun_reconcile_once()
+                except Exception as e:
+                    log("reconcile gagal: %s" % e)
+            write_heartbeat()
+        except Exception as e:
+            log("loop utama error: %s" % e)
+            time.sleep(5)
+
+if __name__ == "__main__":
+    sys.exit(main())
