@@ -477,6 +477,10 @@ def create_order(chat_id, user_id, referral_code, quantity=10, orders=None):
     code = (referral_code or "").strip()
     if not code:
         return None, "Kode referral tidak boleh kosong. Kirim kode referral TopNod kamu."
+    if not code.upper().startswith("TRTN"):
+        return None, ("Kode referral TopNod biasanya diawali TRTN "
+                      "(contoh: TRTN1_EPYLE63BT). Cek lagi kodenya, ya — "
+                      "kemungkinan salah ketik atau bukan kode referral TopNod.")
     if len(code) > 100:
         return None, "Kode referral terlalu panjang."
     try:
@@ -776,6 +780,7 @@ def ask_referral(chat_id, quantity):
     send_message(chat_id,
                  "🛒 Order %d reff — Rp%s\n\n"
                  "Kirim kode referral TopNod kamu (teks).\n"
+                 "Contoh: TRTN1_EPYLE63BT\n"
                  "Admin akan daftarkan %d akun pakai kode itu, progres dilaporkan per 5.\n\n"
                  "Ketik /batal untuk batal." % (
                      quantity, "{:,}".format(quantity * PRICE_PER_REF).replace(",", "."),
