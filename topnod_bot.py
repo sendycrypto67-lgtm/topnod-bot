@@ -711,20 +711,28 @@ def karuhun_reconcile_once():
 
 # ---------------------------------------------------------------- teks
 def start_text():
-    paused_note = ("\n⏸ Layanan sedang JEDA/istirahat. Order baru belum bisa dibuat, "
-                   "coba lagi nanti, ya.\n" if is_paused() else "")
-    return ("🎡 Open Jasa Reff Topnod\n\n"
-            "%s\n\n"
+    paused_note = ("\n⏸ Layanan sedang JEDA/istirahat 😴\n"
+                   "   Order baru belum bisa dibuat, coba lagi nanti ya 🙏\n"
+                   "   (Kamu akan dikabari begitu layanan buka lagi 🔔)\n"
+                   if is_paused() else "")
+    return ("🎡 Open Jasa Reff TopNod ✨\n"
+            "💫 TopNod x USDC Spin 🎰\n"
+            "\n"
             "💰 Harga: Rp1.000/reff\n"
-            "   • 10 reff = Rp10.000\n"
-            "   • 30 reff = Rp30.000\n"
-            "🎟️ Sisa slot hari ini: %d dari 5\n"
+            "   • ✨ 10 reff = Rp10.000\n"
+            "   • ✨ 30 reff = Rp30.000\n"
+            "\n"
+            "🎟️ Slot harian: 5 order per hari\n"
+            "   ✅ Sisa slot hari ini: %d dari 5\n"
+            "\n"
             "⏱️ Estimasi pengerjaan: 1-2 jam\n"
-            "   (estimasi saja, bukan janji pasti; kalau ada antrean, "
-            "waktu tunggu antrean belum termasuk)%s\n\n"
-            "1 order = 1 kode referral kamu. Admin akan daftarkan akun "
-            "pakai kode itu, progres dilaporkan per 5." % (
-                PRODUCT_NAME, slots_remaining(), paused_note))
+            "   ℹ️ Estimasi saja, bukan janji pasti. Kalau ada antrean, "
+            "waktu tunggu antrean belum termasuk ya ⏳\n"
+            "%s\n"
+            "📩 1 order = 1 kode referral kamu\n"
+            "👤 Admin akan daftarkan akun pakai kode itu\n"
+            "📈 Progres dilaporkan per 5 reff" % (
+                slots_remaining(), paused_note))
 
 def start_keyboard():
     return url_keyboard([
