@@ -1,0 +1,6 @@
+.env
+*.log
+*.json
+*.bak
+__pycache__/
+*.pid
