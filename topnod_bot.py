@@ -27,6 +27,7 @@ ORDERS_FILE = os.path.join(BASE_DIR, "orders.json")
 OFFSET_FILE = os.path.join(BASE_DIR, "offset.json")
 HEARTBEAT_FILE = os.path.join(BASE_DIR, "heartbeat.json")
 USERS_FILE = os.path.join(BASE_DIR, "users.json")
+SEEN_USERS_FILE = os.path.join(BASE_DIR, "seen_users.json")
 PAUSED_FILE = os.path.join(BASE_DIR, "paused.json")
 PAUSE_WAITERS_FILE = os.path.join(BASE_DIR, "pause_waiters.json")
 MAX_PAUSE_WAITERS = 500
@@ -177,6 +178,52 @@ def load_users():
 
 def save_users(users):
     _save_json(USERS_FILE, users)
+
+def load_seen_users():
+    return _load_json_with_backup(SEEN_USERS_FILE, {})
+
+def save_seen_users(seen):
+    _save_json(SEEN_USERS_FILE, seen)
+
+def user_label(username, first_name):
+    """Label pengguna untuk notif admin, pola bot GSuite:
+    @username kalau ada, kalau tidak first_name, kalau tidak ada juga '-'."""
+    if username:
+        return "@" + str(username)
+    if first_name:
+        return str(first_name)
+    return "-"
+
+def record_seen_user(chat_id, username=None, first_name=None):
+    """Catat pengguna yang pertama kali berinteraksi. Balik True kalau
+    ini pertama kalinya (dan bukan admin). Disimpan di seen_users.json
+    terpisah dari users.json, karena users.json di-pop saat /start
+    (state isi kode / feedback) sehingga tidak bisa dipakai untuk
+    pelacakan pengguna baru."""
+    try:
+        cid = int(chat_id)
+    except Exception:
+        return False
+    if cid == ADMIN_CHAT_ID:
+        return False
+    with DATA_LOCK:
+        seen = load_seen_users()
+        key = str(cid)
+        if key in seen:
+            return False
+        seen[key] = {"username": username or "", "first_name": first_name or "",
+                     "first_seen": int(time.time())}
+        save_seen_users(seen)
+        return True
+
+def notify_new_user(chat_id, username=None, first_name=None):
+    """Notif pengguna baru ke admin, sekali per orang. Balik True kalau
+    notif dikirim."""
+    if record_seen_user(chat_id, username, first_name):
+        send_message(ADMIN_CHAT_ID, "👤 Pengguna baru bot TopNod\n%s\nID: %s" % (
+            user_label(username, first_name), chat_id))
+        return True
+    return False
 
 def load_feedbacks():
     return _load_json_with_backup(FEEDBACKS_FILE, [])
@@ -887,7 +934,7 @@ def karuhun_poll_once():
                              "✅ Pembayaran order %s terdeteksi (Rp%s). Pengerjaan segera dimulai, estimasi 1-2 jam." % (
                                  o["order_id"], "{:,}".format(paid_amt or o.get("price") or 10000).replace(",", ".")))
                 send_message(ADMIN_CHAT_ID,
-                             "💰 Order %s sudah dibayar (Rp%s). Kode referral: %s. Tekan ▶️ Mulai kerjakan kalau sudah mulai." % (
+                             "💰 Pembayaran masuk!\n🆔 %s — Rp%s\n🎡 Kode: %s\n▶️ Tekan Mulai kalau sudah mulai kerjakan." % (
                                  o["order_id"], "{:,}".format(paid_amt or o.get("price") or 10000).replace(",", "."),
                                  o.get("referral_code") or "-"))
                 log("karuhun poll %s terbayar" % o["order_id"])
@@ -1173,7 +1220,7 @@ def ask_referral(chat_id, quantity):
                      quantity, "{:,}".format(quantity * PRICE_PER_REF).replace(",", "."),
                      quantity))
 
-def handle_referral_code(chat_id, user_id, code):
+def handle_referral_code(chat_id, user_id, code, username=None, first_name=None):
     users = load_users()
     state = users.get(str(chat_id)) or {}
     in_flow = bool(state.get("awaiting_code"))
@@ -1213,6 +1260,13 @@ def handle_referral_code(chat_id, user_id, code):
         # sampai window 10 menit habis — state tidak dihapus.
         send_message(chat_id, "❌ %s\n\nKamu masih bisa kirim kode lain selama sisa waktu kunci ya." % err, reply_markup=start_keyboard())
         return
+    # Kabari admin sekali untuk SETIAP order baru, di sini (bukan di
+    # akhir fungsi): order yang langsung ke QRIS kembali lebih awal
+    # dari fungsi ini dan sebelumnya tidak pernah memicu notif ini.
+    send_message(ADMIN_CHAT_ID, "🎉 Order baru masuk!\n🆔 %s\n🎡 Kode: %s\n📦 %d reff — Rp%s\n👤 Pembeli: %s" % (
+        order.get("order_id"), order.get("referral_code"), quantity,
+        "{:,}".format(int(order.get("price") or quantity * PRICE_PER_REF)).replace(",", "."),
+        user_label(username, first_name)))
     users.pop(str(chat_id), None)
     save_users(users)
     clear_entry_hold()
@@ -1237,8 +1291,6 @@ def handle_referral_code(chat_id, user_id, code):
                 "Kamu belum perlu bayar. Bot kabari begitu QRIS kamu diterbitkan." % (
                     order.get("order_id"), order.get("referral_code"), quantity, queue_text(order)))
     send_message(chat_id, text, reply_markup=start_keyboard())
-    send_message(ADMIN_CHAT_ID, "🆕 Order baru %s — kode %s — %s" % (
-        order.get("order_id"), order.get("referral_code"), queue_text(order)))
 
 def admin_action(action, order_id, chat_id, step_arg=None):
     orders = load_orders()
@@ -1458,6 +1510,8 @@ def handle_callback(cb):
     if chat_id is None:
         return
     answer_callback(cq_id)
+    frm = cb.get("from") or {}
+    notify_new_user(chat_id, frm.get("username"), frm.get("first_name"))
     if data == "order":
         ask_quantity(chat_id)
     elif data == "info":
@@ -1548,13 +1602,65 @@ def handle_callback(cb):
             except Exception:
                 pass
 
+def handle_broadcast(chat_id, text):
+    """Perintah /broadcast <teks> (admin saja). Kirim teks ke semua
+    kontak TopNod yang dikenal: pembeli dari orders.json + penunggu
+    antrean + penunggu jeda + pemegang entry. users.json TIDAK dipakai
+    sebagai sumber (kosong). Duplikat dihitung sekali, admin tidak
+    ikut. Kirim gagal ke satu orang dilewati dan dihitung gagal.
+    Balas ringkasan hitungan ke admin."""
+    if chat_id != ADMIN_CHAT_ID:
+        send_message(chat_id, "⛔ Akses ditolak.")
+        return
+    body = (text or "").strip()
+    if not body:
+        send_message(chat_id, "Cara pakai: /broadcast <teks>")
+        return
+    targets = set()
+    for o in load_orders():
+        if isinstance(o, dict) and o.get("buyer_chat_id"):
+            try:
+                targets.add(int(o["buyer_chat_id"]))
+            except Exception:
+                pass
+    for w in load_queue_waiters():
+        if isinstance(w, dict) and w.get("chat_id"):
+            targets.add(int(w["chat_id"]))
+    for cid in load_pause_waiters():
+        try:
+            targets.add(int(cid))
+        except Exception:
+            pass
+    entry = load_entry_hold()
+    if entry and entry.get("chat_id"):
+        try:
+            targets.add(int(entry["chat_id"]))
+        except Exception:
+            pass
+    targets.discard(int(ADMIN_CHAT_ID))
+    ok = 0
+    fail = 0
+    for cid in sorted(targets):
+        try:
+            res = send_message(cid, body)
+            if isinstance(res, dict) and res.get("ok"):
+                ok += 1
+            else:
+                fail += 1
+        except Exception:
+            fail += 1
+    send_message(chat_id, "Broadcast terkirim ke %d orang, %d gagal." % (ok, fail))
+    log("broadcast admin ke %d orang (%d gagal)" % (ok, fail))
+
 def handle_message(msg):
     chat = msg.get("chat") or {}
     chat_id = chat.get("id")
     user_id = (msg.get("from") or {}).get("id") or chat_id
+    frm = msg.get("from") or {}
     text = (msg.get("text") or "").strip()
     if chat_id is None:
         return
+    notify_new_user(chat_id, frm.get("username"), frm.get("first_name"))
     if text.startswith("/start"):
         users = load_users()
         users.pop(str(chat_id), None)
@@ -1567,12 +1673,15 @@ def handle_message(msg):
     if text.startswith("/admin"):
         handle_admin(chat_id)
         return
+    if text == "/broadcast" or text.startswith("/broadcast "):
+        handle_broadcast(chat_id, text[len("/broadcast"):])
+        return
     if text.startswith("/batal") or text.startswith("/cancel"):
         send_message(chat_id, cancel_buyer_order(chat_id), reply_markup=start_keyboard())
         return
     users = load_users()
     if (users.get(str(chat_id)) or {}).get("awaiting_code"):
-        handle_referral_code(chat_id, user_id, text)
+        handle_referral_code(chat_id, user_id, text, frm.get("username"), frm.get("first_name"))
         return
     if (users.get(str(chat_id)) or {}).get("awaiting_feedback"):
         handle_feedback_text(chat_id, user_id, text)
@@ -1647,12 +1756,14 @@ def main():
         {"command": "start", "description": "Menu utama dan order TopNod"},
         {"command": "info", "description": "Tentang layanan & informasi"},
         {"command": "admin", "description": "Panel admin"},
+        {"command": "broadcast", "description": "Kirim pengumuman ke semua pengguna (admin)"},
     ]})
     if res.get("ok"):
         res2 = tg_call("setMyCommands", {"commands": [
             {"command": "start", "description": "Menu utama dan order TopNod"},
             {"command": "info", "description": "Tentang layanan & informasi"},
             {"command": "admin", "description": "Panel admin"},
+            {"command": "broadcast", "description": "Kirim pengumuman ke semua pengguna (admin)"},
         ], "scope": {"type": "all_private_chats"}})
         if res2.get("ok"):
             tg_call("setChatMenuButton", {"menu_button": {"type": "commands"}})
