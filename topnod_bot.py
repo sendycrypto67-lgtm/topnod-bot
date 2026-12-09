@@ -33,6 +33,8 @@ MAX_PAUSE_WAITERS = 500
 QUEUE_WAITERS_FILE = os.path.join(BASE_DIR, "queue_waiters.json")
 MAX_QUEUE_WAITERS = 500
 ENTRY_HOLD_FILE = os.path.join(BASE_DIR, "entry_hold.json")
+FEEDBACKS_FILE = os.path.join(BASE_DIR, "feedbacks.json")
+FEEDBACK_MAX_LEN = 500  # maksimal karakter feedback pembeli
 TNOD_ENTRY_WINDOW = 600  # kunci 10 menit untuk kirim kode referral
 PID_FILE = os.path.join(BASE_DIR, "topnod_bot.pid")
 
@@ -175,6 +177,18 @@ def load_users():
 
 def save_users(users):
     _save_json(USERS_FILE, users)
+
+def load_feedbacks():
+    return _load_json_with_backup(FEEDBACKS_FILE, [])
+
+def save_feedbacks(feedbacks):
+    _save_json(FEEDBACKS_FILE, feedbacks)
+
+def feedback_for_order(order_id):
+    for f in load_feedbacks():
+        if isinstance(f, dict) and f.get("order_id") == order_id:
+            return f
+    return None
 
 def is_paused():
     data = _load_json_with_backup(PAUSED_FILE, {})
@@ -1266,7 +1280,8 @@ def admin_action(action, order_id, chat_id, step_arg=None):
         o["done_at"] = int(time.time())
         save_one_order(o)
         qty = int(o.get("quantity") or 10)
-        send_message(buyer, "✅ Selesai! Order %s: %d/%d akun sudah didaftarkan pakai kode referral kamu. Terima kasih! 🎉" % (order_id, qty, qty))
+        send_message(buyer, "✅ Selesai! Order %s: %d/%d akun sudah didaftarkan pakai kode referral kamu. Terima kasih! 🎉" % (order_id, qty, qty),
+                     reply_markup=url_keyboard([[("⭐ Beri Feedback", "feedback:%s" % order_id)]]))
         send_message(chat_id, "✅ Order %s selesai (%d/%d)." % (order_id, qty, qty))
         log("order %s selesai" % order_id)
         advance_turn()
@@ -1374,6 +1389,67 @@ def admin_cancel_order(order_id, chat_id):
     else:
         send_message(chat_id, text)
 
+def handle_feedback_button(chat_id, order_id):
+    """Tombol 'Beri Feedback' di pesan selesai. Hanya untuk pembeli
+    pemilik order yang statusnya done; masuk mode isi feedback."""
+    orders = load_orders()
+    o = find_order(orders, order_id)
+    if not o or o.get("buyer_chat_id") != chat_id or o.get("status") != "done":
+        send_message(chat_id, "Feedback hanya bisa dikirim untuk order kamu yang sudah selesai.",
+                     reply_markup=start_keyboard())
+        return
+    if feedback_for_order(order_id):
+        send_message(chat_id, "Feedback untuk order ini sudah diterima, terima kasih! 🙏",
+                     reply_markup=start_keyboard())
+        return
+    users = load_users()
+    u = users.get(str(chat_id)) or {}
+    u["awaiting_feedback"] = order_id
+    users[str(chat_id)] = u
+    save_users(users)
+    send_message(chat_id, "⭐ Terima kasih! Ceritakan pengalaman order kamu di chat ini — ketik saja feedbacknya (maksimal 500 karakter).")
+
+def handle_feedback_text(chat_id, user_id, text):
+    """Tangkap teks feedback pembeli yang sedang mode isi feedback."""
+    users = load_users()
+    u = users.get(str(chat_id)) or {}
+    order_id = u.get("awaiting_feedback")
+    orders = load_orders()
+    o = find_order(orders, order_id) if order_id else None
+    if not o or o.get("buyer_chat_id") != chat_id or o.get("status") != "done":
+        u.pop("awaiting_feedback", None)
+        users[str(chat_id)] = u
+        save_users(users)
+        send_message(chat_id, "Maaf, order untuk feedback ini sudah tidak tersedia.",
+                     reply_markup=start_keyboard())
+        return
+    if not text:
+        send_message(chat_id, "Feedbacknya masih kosong, ketik feedback kamu ya.")
+        return
+    if len(text) > FEEDBACK_MAX_LEN:
+        send_message(chat_id, "Feedbacknya terlalu panjang (maksimal 500 karakter). Tolong dipersingkat ya.")
+        return
+    if feedback_for_order(order_id):
+        u.pop("awaiting_feedback", None)
+        users[str(chat_id)] = u
+        save_users(users)
+        send_message(chat_id, "Feedback untuk order ini sudah diterima, terima kasih! 🙏",
+                     reply_markup=start_keyboard())
+        return
+    fb = {"order_id": order_id, "buyer_chat_id": chat_id,
+          "text": text, "at": int(time.time())}
+    feedbacks = load_feedbacks()
+    feedbacks.append(fb)
+    save_feedbacks(feedbacks)
+    u.pop("awaiting_feedback", None)
+    users[str(chat_id)] = u
+    save_users(users)
+    send_message(ADMIN_CHAT_ID,
+                 "⭐ Feedback baru\nOrder: %s\nPembeli: %s\nIsi:\n%s" % (order_id, chat_id, text))
+    send_message(chat_id, "🙏 Terima kasih atas feedbacknya! Senang bisa membantu.",
+                 reply_markup=start_keyboard())
+    log("feedback %s dari %s" % (order_id, chat_id))
+
 def handle_callback(cb):
     data = cb.get("data") or ""
     chat_id = (cb.get("message") or {}).get("chat", {}).get("id")
@@ -1446,6 +1522,8 @@ def handle_callback(cb):
         if qty not in QUANTITY_CHOICES:
             qty = 10
         ask_referral(chat_id, qty)
+    elif data.startswith("feedback:"):
+        handle_feedback_button(chat_id, data.split(":", 1)[1])
     elif ":" in data:
         parts = data.split(":")
         action = parts[0]
@@ -1495,6 +1573,9 @@ def handle_message(msg):
     users = load_users()
     if (users.get(str(chat_id)) or {}).get("awaiting_code"):
         handle_referral_code(chat_id, user_id, text)
+        return
+    if (users.get(str(chat_id)) or {}).get("awaiting_feedback"):
+        handle_feedback_text(chat_id, user_id, text)
         return
     if text.strip().upper().startswith("TRTN"):
         pos = queue_waiter_position(chat_id)
