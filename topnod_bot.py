@@ -194,6 +194,53 @@ def user_label(username, first_name):
         return str(first_name)
     return "-"
 
+def censor_name(name):
+    """Sensor nama/username untuk pesan ke pembeli lain:
+    >=5 huruf: 2 awal + *** + 2 akhir; 3-4 huruf: 1 awal + *** + 1 akhir;
+    2 huruf: 1 awal + ***; 1 huruf: huruf + ***."""
+    name = str(name or "").strip()
+    if not name:
+        return ""
+    if len(name) >= 5:
+        return name[:2] + "***" + name[-2:]
+    if len(name) >= 3:
+        return name[0] + "***" + name[-1]
+    if len(name) == 2:
+        return name[0] + "***"
+    return name + "***"
+
+def censored_buyer_label(chat_id=None, order=None):
+    """Label pembeli yang sedang order, disensor, untuk pesan ke pembeli
+    lain. Username dari order dulu, lalu seen_users.json; kalau tidak ada,
+    pakai first_name disensor; kalau tidak ada juga, 'pembeli lain'."""
+    username = ""
+    first_name = ""
+    if isinstance(order, dict):
+        username = order.get("buyer_username") or ""
+        first_name = order.get("buyer_first_name") or ""
+    if not username and not first_name and chat_id is not None:
+        seen = load_seen_users()
+        rec = seen.get(str(chat_id)) or {}
+        username = rec.get("username") or ""
+        first_name = rec.get("first_name") or ""
+    if username:
+        return "@" + censor_name(username)
+    if first_name:
+        return censor_name(first_name)
+    return "pembeli lain"
+
+def current_buyer_censored_label(orders=None):
+    """Username disensor dari pembeli yang sedang memegang giliran:
+    order aktif (awaiting_karuhun/working, jadi tetap sama setelah bayar
+    dan saat dikerjakan), kalau tidak ada, pemegang entry 10 menit."""
+    act = active_order(orders)
+    if act is not None:
+        return censored_buyer_label(act.get("buyer_chat_id"), act)
+    entry = load_entry_hold()
+    if entry:
+        return censored_buyer_label(entry.get("chat_id"))
+    return "pembeli lain"
+
 def record_seen_user(chat_id, username=None, first_name=None):
     """Catat pengguna yang pertama kali berinteraksi. Balik True kalau
     ini pertama kalinya (dan bukan admin). Disimpan di seen_users.json
@@ -727,8 +774,8 @@ def create_order(chat_id, user_id, referral_code, quantity=10, orders=None):
         if act is not None:
             if int(act.get("buyer_chat_id") or 0) == int(chat_id):
                 return None, "Kamu sudah punya order yang sedang diproses (%s). Tunggu sampai selesai ya." % act.get("order_id")
-            return None, ("⏳ Ada order lain yang sedang dikerjakan/dibayar. "
-                          "Tekan 🛒 Order untuk masuk antrean — bot kabari begitu kunci terbuka, siapa cepat dia dapat.")
+            return None, ("⏳ Layanan sedang diorder oleh %s. "
+                          "Tekan 🛒 Order untuk masuk antrean — bot kabari begitu kunci terbuka, siapa cepat dia dapat." % censored_buyer_label(act.get("buyer_chat_id"), act))
         orders = load_orders() if orders is None else orders
         if slots_remaining(orders) <= 0:
             return None, "Stock hari ini sudah habis (5 order/hari). Coba lagi besok, ya."
@@ -1181,7 +1228,7 @@ def ask_quantity(chat_id):
         add_queue_waiter(chat_id, chat_id)
         pos = queue_waiter_position(chat_id)
         send_message(chat_id,
-                     "⏳ Ada order lain yang sedang dikerjakan. Kamu masuk antrean #%d — bot kabari begitu kunci terbuka, siapa cepat dia dapat ya, jadi tidak perlu bayar dulu." % pos,
+                     "⏳ Layanan sedang diorder oleh %s. Kamu masuk antrean #%d — bot kabari begitu kunci terbuka, siapa cepat dia dapat ya, jadi tidak perlu bayar dulu." % (current_buyer_censored_label(orders), pos),
                      reply_markup=start_keyboard())
         return
     set_entry_hold(chat_id, chat_id)
@@ -1261,6 +1308,12 @@ def handle_referral_code(chat_id, user_id, code, username=None, first_name=None)
         # sampai window 10 menit habis — state tidak dihapus.
         send_message(chat_id, "❌ %s\n\nKamu masih bisa kirim kode lain selama sisa waktu kunci ya." % err, reply_markup=start_keyboard())
         return
+    # Simpan username pembeli di order, supaya penunggu berikutnya bisa
+    # dikabari siapa yang sedang order (disensor) walau seen_users belum
+    # mencatatnya. Notif admin tetap nama lengkap, tidak disensor.
+    order["buyer_username"] = username or ""
+    order["buyer_first_name"] = first_name or ""
+    save_one_order(order)
     # Kabari admin sekali untuk SETIAP order baru, di sini (bukan di
     # akhir fungsi): order yang langsung ke QRIS kembali lebih awal
     # dari fungsi ini dan sebelumnya tidak pernah memicu notif ini.
