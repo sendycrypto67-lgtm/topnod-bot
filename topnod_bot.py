@@ -344,6 +344,49 @@ def notify_pause_waiters():
     log("kabar buka ke %d penunggu jeda" % sent)
     return sent
 
+def pause_notification_text():
+    """Teks notif jeda otomatis, TANPA jam (jam hanya untuk broadcast
+    satu kali, bukan untuk notif otomatis). Baris 'sudah diselesaikan'
+    hanya muncul kalau memang tidak ada order yang sedang jalan/antre,
+    supaya tidak klaim selesai padahal masih ada order di tengah jalan."""
+    text = ("⏸ Layanan dijeda sebentar\n\n"
+            "Admin sedang ishoma dulu. 🙏\n"
+            "Istirahat, Sholat, Makan 🕵🏻‍♂️\n\n")
+    pending = [o for o in load_orders()
+               if isinstance(o, dict) and o.get("status") in ("queued", "awaiting_karuhun", "working")]
+    if not pending:
+        text += "Order yang sudah masuk sebelumnya sudah diselesaikan ✅\n\n"
+    text += "Tekan 🛒 Order saat jeda, nanti kamu akan dikabari begitu admin buka layanan lagi."
+    return text
+
+def notify_pause_all():
+    """Kirim notif jeda otomatis ke semua pengguna yang pernah /start
+    (seen_users.json, admin tidak ikut). Kirim gagal per orang dilewati
+    dan dihitung. Balik (terkirim, gagal)."""
+    seen = load_seen_users()
+    targets = []
+    for key in seen:
+        try:
+            cid = int(key)
+        except Exception:
+            continue
+        if cid != ADMIN_CHAT_ID:
+            targets.append(cid)
+    text = pause_notification_text()
+    ok = 0
+    fail = 0
+    for cid in sorted(targets):
+        try:
+            res = send_message(cid, text)
+            if isinstance(res, dict) and res.get("ok"):
+                ok += 1
+            else:
+                fail += 1
+        except Exception:
+            fail += 1
+    log("notif jeda otomatis ke %d orang (%d gagal)" % (ok, fail))
+    return ok, fail
+
 # ---------------------------------------------------------------- kunci entry 10 menit + penunggu antrean
 def load_entry_hold():
     """Kunci entry yang sedang dipegang satu pembeli (persisten di file,
@@ -1588,8 +1631,13 @@ def handle_callback(cb):
         if chat_id != ADMIN_CHAT_ID:
             send_message(chat_id, "⛔ Akses ditolak.")
             return
+        was_paused = is_paused()
         set_paused(True)
-        send_message(chat_id, "⏸ Layanan dijeda. Order baru dan pembayaran baru ditahan; antrean dan order yang ada tetap tersimpan.")
+        if was_paused:
+            send_message(chat_id, "⏸ Layanan sudah dijeda. Order baru dan pembayaran baru ditahan; antrean dan order yang ada tetap tersimpan.")
+        else:
+            ok, fail = notify_pause_all()
+            send_message(chat_id, "⏸ Layanan dijeda. Order baru dan pembayaran baru ditahan; antrean dan order yang ada tetap tersimpan. Notifikasi jeda terkirim ke %d pengguna (%d gagal)." % (ok, fail))
         log("layanan dijeda admin")
         try:
             edit_message(chat_id, msg_id, admin_text(), reply_markup=admin_keyboard())
