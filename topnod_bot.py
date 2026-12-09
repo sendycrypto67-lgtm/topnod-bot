@@ -670,7 +670,7 @@ def create_order(chat_id, user_id, referral_code, quantity=10, orders=None):
                           "Tekan 🛒 Order untuk masuk antrean — bot kabari begitu kunci terbuka, siapa cepat dia dapat.")
         orders = load_orders() if orders is None else orders
         if slots_remaining(orders) <= 0:
-            return None, "Slot hari ini sudah habis (5 order/hari). Coba lagi besok, ya."
+            return None, "Stock hari ini sudah habis (5 order/hari). Coba lagi besok, ya."
         today = orders_today(orders)
         for o in today:
             if o.get("status") in SLOT_STATUSES and (o.get("referral_code") or "").strip().lower() == code.lower():
@@ -890,7 +890,7 @@ def karuhun_poll_once():
                 o["status"] = "expired_karuhun"
                 save_one_order(o)
                 send_message(o["buyer_chat_id"],
-                             "⏰ QRIS order %s sudah kedaluwarsa (15 menit) dan belum dibayar. Order ditutup. Silakan order lagi kalau slot masih ada." % o["order_id"])
+                             "⏰ QRIS order %s sudah kedaluwarsa (15 menit) dan belum dibayar. Order ditutup. Silakan order lagi kalau stock masih ada." % o["order_id"])
                 send_message(ADMIN_CHAT_ID, "⏰ Order %s kedaluwarsa (tidak dibayar)." % o["order_id"])
                 log("karuhun poll %s kedaluwarsa" % o["order_id"])
                 advance_turn()
@@ -915,8 +915,8 @@ def start_text():
             "   • ✨ 10 reff = Rp10.000\n"
             "   • ✨ 30 reff = Rp30.000\n"
             "\n"
-            "🎟️ Slot harian: 5 order per hari\n"
-            "   ✅ Sisa slot hari ini: %d dari 5\n"
+            "🎟️ Stock harian: 5 order per hari\n"
+            "   ✅ Sisa stock hari ini: %d dari 5\n"
             "\n"
             "⏱️ Estimasi pengerjaan: 1-2 jam\n"
             "   ℹ️ Estimasi saja, bukan janji pasti. Kalau ada antrean, "
@@ -948,7 +948,7 @@ def info_text():
             "1. 1 kode referral = 1 order per hari, reset besok.\n"
             "2. Maksimal 30 referral per 1 kode referral per hari.\n"
             "3. Pilihan order: 10 reff Rp10.000 atau 30 reff Rp30.000.\n"
-            "4. Slot terbatas 5 order per hari; kalau habis, coba lagi besok.\n"
+            "4. Stock terbatas 5 order per hari; kalau habis, coba lagi besok.\n"
             "5. Kode referral harus diawali TRTN.\n"
             "6. Order dikerjakan satu per satu sesuai antrean; pembeli bayar "
             "saat gilirannya tiba.\n"
@@ -990,7 +990,7 @@ def admin_text():
     orders = orders_today()
     lines = ["🛠 Panel Admin — TopNod\n",
              "Layanan: %s\n" % ("⏸ JEDA/istirahat" if is_paused() else "✅ Buka"),
-             "Sisa slot hari ini: %d dari 5\n" % slots_remaining(orders)]
+             "Sisa stock hari ini: %d dari 5\n" % slots_remaining(orders)]
     unpaid = unpaid_holding_orders(orders)
     if unpaid:
         exps = [int(o.get("karuhun_expired_at") or 0) for o in unpaid if o.get("karuhun_expired_at")]
@@ -1324,9 +1324,9 @@ def cancel_unpaid_order(order, actor="buyer"):
         save_one_order(order)
         buyer = order.get("buyer_chat_id")
         if actor == "admin":
-            send_message(buyer, "❌ Order %s dibatalkan admin. Slot dan kode referral kamu sudah bebas." % oid)
+            send_message(buyer, "❌ Order %s dibatalkan admin. Stock dan kode referral kamu sudah bebas." % oid)
         else:
-            send_message(buyer, "✅ Order %s dibatalkan. Slot dan kode referral kamu sudah bebas — silakan order lagi kalau mau." % oid)
+            send_message(buyer, "✅ Order %s dibatalkan. Stock dan kode referral kamu sudah bebas — silakan order lagi kalau mau." % oid)
         log("order %s dibatalkan (%s)" % (oid, actor))
         advance_turn()
         return True, "CANCELLED"
@@ -1370,7 +1370,7 @@ def admin_cancel_order(order_id, chat_id):
         return
     ok, text = cancel_unpaid_order(order, actor="admin")
     if ok:
-        send_message(chat_id, "❌ Order %s dibatalkan. Sisa slot hari ini: %d dari 5. Pembeli sudah dikabari." % (order_id, slots_remaining()))
+        send_message(chat_id, "❌ Order %s dibatalkan. Sisa stock hari ini: %d dari 5. Pembeli sudah dikabari." % (order_id, slots_remaining()))
     else:
         send_message(chat_id, text)
 
