@@ -537,7 +537,7 @@ reset_data()
 b.set_paused(False)
 _st = b.start_text()
 check("start: slot harian 5 order per hari", "5 order per hari" in _st, _st)
-check("start: sisa slot dinamis 5 dari 5", "Sisa stock hari ini: 5 dari 5" in _st, _st)
+check("start: sisa stock 5 ✅", "Sisa stock: 5 ✅" in _st, _st)
 check("start: harga 10/30 reff", "10 reff = Rp10.000" in _st and "30 reff = Rp30.000" in _st, _st)
 check("start: estimasi + manual satu per satu", "1-2 jam" in _st and "Dikerjakan manual" in _st and "satu per satu" in _st and "antrean" in _st, _st)
 check("start: tanpa 'bukan janji pasti'", "bukan janji pasti" not in _st, _st)
@@ -545,11 +545,11 @@ check("start: 1 order 1 kode + progres per 5", "1 order = 1 kode referral" in _s
 check("start: tanpa Sendy/TopWin/refund", "sendy" not in _st.lower() and "topwin" not in _st.lower() and "refund" not in _st.lower(), _st)
 check("start: tanpa jeda saat buka", "JEDA" not in _st, _st)
 o, err = b.create_order(1201, 1201, "TRTN-SLOT1", 10)
-check("start: sisa slot berkurang jadi 4 dari 5", o is not None and "Sisa stock hari ini: 4 dari 5" in b.start_text(), b.start_text())
+check("start: sisa stock berkurang jadi 4 ✅", o is not None and "Sisa stock: 4 ✅" in b.start_text(), b.start_text())
 b.set_paused(True)
 _stp = b.start_text()
 check("start saat jeda: janji kabar buka lagi", "JEDA" in _stp and "dikabari begitu layanan buka lagi" in _stp, _stp)
-check("start saat jeda: slot tetap tampil", "5 order per hari" in _stp and "Sisa stock hari ini:" in _stp, _stp)
+check("start saat jeda: slot tetap tampil", "5 order per hari" in _stp and "Sisa stock:" in _stp, _stp)
 b.set_paused(False)
 
 # 26 kunci entry 10 menit
@@ -707,7 +707,7 @@ kb = b.admin_keyboard()
 texts = [btn.get("text", "") for row in kb["inline_keyboard"] for btn in row]
 check("panel ada tombol Batalkan order", any("Batalkan order" in t for t in texts), str(texts))
 check("panel belum bayar tanpa tombol Mulai", not any(t.startswith("▶️ Mulai") for t in texts), str(texts))
-check("slot panel tetap hitung belum bayar", "Sisa stock hari ini: 4 dari 5" in txt, txt)
+check("slot panel tetap hitung belum bayar", "Sisa stock: 4 ✅" in txt, txt)
 CHECK_MODE["mode"] = "paid"
 b.karuhun_poll_once()
 txt = b.admin_text()
@@ -726,7 +726,7 @@ o = b.load_orders()[0]
 check("admin batalkan belum bayar", o.get("status") == "cancelled", str(o.get("status")))
 check("slot kembali setelah admin batal", b.slots_remaining() == 5)
 check("pembeli dikabari admin batal", any("dibatalkan admin" in t for t in buyer_texts(1802)), str(buyer_texts(1802)))
-check("admin dikabari slot kembali", any("Sisa stock hari ini: 5 dari 5" in t for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("admin dikabari slot kembali", any("Sisa stock: 5 ✅" in t for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
 check("tidak ada entry otomatis untuk penunggu", b.load_entry_hold() is None, str(b.load_entry_hold()))
 check("penunggu dikabari kunci terbuka", any("Kunci sudah terbuka" in t for t in buyer_texts(1803)), str(buyer_texts(1803)))
 check("daftar penunggu kosong setelah kabar", b.load_queue_waiters() == [])
@@ -984,6 +984,20 @@ b.save_orders([{"order_id": "TN-20261209-001", "buyer_chat_id": 2501, "referral_
 SENT.clear()
 b.ask_quantity(2502)
 check("tanpa nama jadi pembeli lain", any("Layanan sedang diorder oleh pembeli lain" in t for t in buyer_texts(2502)), str(buyer_texts(2502)))
+
+# Fitur D: sisa stock simpel, tanpa "dari 5"
+reset_data()
+check("stock_line 5 ✅", b.stock_line() == "Sisa stock: 5 ✅", b.stock_line())
+check("start admin hanya terima 5", "Admin hanya menerima 5 order per hari" in b.start_text(), b.start_text())
+check("start tanpa dari 5", "dari 5" not in b.start_text(), b.start_text())
+check("info admin hanya terima 5", "Admin hanya menerima 5 order per hari" in b.info_text(), b.info_text())
+check("info tanpa dari 5", "dari 5" not in b.info_text(), b.info_text())
+for i in range(5):
+    b.create_order(2600 + i, 2600 + i, "TRTN-STK%d" % i, 10)
+check("stock_line 0 ❌", b.stock_line() == "Sisa stock: 0 ❌", b.stock_line())
+check("start habis 0 ❌", "Sisa stock: 0 ❌" in b.start_text(), b.start_text())
+check("start habis tanpa dari 5", "dari 5" not in b.start_text(), b.start_text())
+check("admin panel habis 0 ❌", "Sisa stock: 0 ❌" in b.admin_text(), b.admin_text())
 
 # grep: pesan reservasi giliran dan fungsi promosi tidak ada lagi
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "topnod_bot.py")).read()
