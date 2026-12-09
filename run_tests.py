@@ -74,6 +74,7 @@ def check(name, cond, detail=""):
 
 def reset_data():
     for f in ("orders.json", "orders.json.bak", "users.json", "users.json.bak",
+              "seen_users.json", "seen_users.json.bak",
               "feedbacks.json", "feedbacks.json.bak",
               "paused.json", "paused.json.bak",
               "pause_waiters.json", "pause_waiters.json.bak",
@@ -102,12 +103,12 @@ def kb_callbacks(chat_id):
                     out.append(btn.get("callback_data"))
     return out
 
-def buyer_order_flow(chat_id, code, qty=10):
+def buyer_order_flow(chat_id, code, qty=10, username=None, first_name=None):
     """Simulasi alur lengkap pembeli: tap Order -> pilih qty -> kirim kode."""
     b.ask_quantity(chat_id)
     b.handle_callback({"id": "cb-%s" % chat_id, "data": "qty:%d" % qty,
                        "message": {"chat": {"id": chat_id}, "message_id": 1}})
-    b.handle_referral_code(chat_id, chat_id, code)
+    b.handle_referral_code(chat_id, chat_id, code, username, first_name)
 
 # 1-3 gateway_payment_state
 check("gw paid status", b.gateway_payment_state({"status": "paid"})[0] == "paid")
@@ -179,7 +180,7 @@ orders = b.load_orders()
 check("order1 working setelah bayar", orders[0].get("status") == "working", str(orders[0].get("status")))
 check("order1 txid tersimpan", orders[0].get("karuhun_transaction_id") == "tx-1")
 check("buyer dikabari bayar", any("Pembayaran order" in t and "terdeteksi" in t for t in buyer_texts(201)))
-check("admin dikabari bayar", any("sudah dibayar" in t for t in buyer_texts(b.ADMIN_CHAT_ID)))
+check("admin dikabari bayar", any("Pembayaran masuk!" in t for t in buyer_texts(b.ADMIN_CHAT_ID)))
 check("U2 tetap penunggu", b.queue_waiter_position(202) == 1)
 
 # 9 admin: mulai -> prog 5 -> done, lalu semua penunggu dikabari kunci terbuka (FCFS)
@@ -839,6 +840,96 @@ check("fb kedua tidak dobel", len(b.load_feedbacks()) == 1)
 SENT.clear()
 b.handle_message({"chat": {"id": 999}, "from": {"id": 999}, "text": "halo"})
 check("fb tanpa state fallback default", any("Tekan /start untuk menu utama" in t for t in buyer_texts(999)), str(buyer_texts(999)))
+
+# Fitur A: notif pengguna baru (sekali saja, bukan admin)
+reset_data()
+SENT.clear()
+b.handle_message({"chat": {"id": 2101}, "from": {"id": 2101, "username": "renbaru", "first_name": "Ren"}, "text": "/start"})
+check("baru notif admin sekali", sum(1 for t in buyer_texts(b.ADMIN_CHAT_ID) if "Pengguna baru bot TopNod" in t) == 1, str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("baru format persis", any(t == "👤 Pengguna baru bot TopNod\n@renbaru\nID: 2101" for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("baru tercatat di seen", b.load_seen_users().get("2101", {}).get("username") == "renbaru")
+SENT.clear()
+b.handle_message({"chat": {"id": 2101}, "from": {"id": 2101, "username": "renbaru", "first_name": "Ren"}, "text": "/start"})
+b.handle_message({"chat": {"id": 2101}, "from": {"id": 2101, "username": "renbaru", "first_name": "Ren"}, "text": "/info"})
+check("baru interaksi kedua tanpa notif", not any("Pengguna baru" in t for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("baru seen bertahan setelah pop start", "2101" in b.load_seen_users() and b.load_users().get("2101") is None)
+SENT.clear()
+b.handle_message({"chat": {"id": b.ADMIN_CHAT_ID}, "from": {"id": b.ADMIN_CHAT_ID, "username": "adminsendy"}, "text": "/start"})
+check("baru admin sendiri tanpa notif", not any("Pengguna baru" in t for t in buyer_texts(b.ADMIN_CHAT_ID)))
+SENT.clear()
+b.handle_message({"chat": {"id": 2102}, "from": {"id": 2102, "first_name": "Budi"}, "text": "/start"})
+check("baru label first_name", any(t == "👤 Pengguna baru bot TopNod\nBudi\nID: 2102" for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+SENT.clear()
+b.handle_message({"chat": {"id": 2103}, "from": {"id": 2103}, "text": "/start"})
+check("baru label strip", any(t == "👤 Pengguna baru bot TopNod\n-\nID: 2103" for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+SENT.clear()
+b.handle_callback({"id": "cb-2104", "from": {"id": 2104, "username": "tapaja"}, "data": "info",
+                   "message": {"chat": {"id": 2104}, "message_id": 1}})
+check("baru via tombol callback", any(t == "👤 Pengguna baru bot TopNod\n@tapaja\nID: 2104" for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+
+# Fitur A: notif order baru + sudah dibayar format baru
+reset_data()
+SENT.clear()
+buyer_order_flow(2105, "TRTN-NEW1", 30, username="pembeli1")
+oid = b.load_orders()[0]["order_id"]
+check("order baru notif admin format", any(t == "🎉 Order baru masuk!\n🆔 %s\n🎡 Kode: TRTN-NEW1\n📦 30 reff — Rp30.000\n👤 Pembeli: @pembeli1" % oid for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("order baru sekali saja", sum(1 for t in buyer_texts(b.ADMIN_CHAT_ID) if "Order baru masuk!" in t) == 1)
+check("order baru tanpa teks lama", not any("🆕 Order baru" in t for (_, t) in SENT))
+CHECK_MODE["mode"] = "paid"
+SENT.clear()
+b.karuhun_poll_once()
+check("bayar notif admin format", any(t == "💰 Pembayaran masuk!\n🆔 %s — Rp30.009\n🎡 Kode: TRTN-NEW1\n▶️ Tekan Mulai kalau sudah mulai kerjakan." % oid for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("bayar tanpa teks lama", not any("sudah dibayar" in t for (_, t) in SENT))
+
+# Fitur B: /broadcast (admin saja)
+reset_data()
+SENT.clear()
+b.handle_message({"chat": {"id": 2201}, "from": {"id": 2201}, "text": "/broadcast halo semua"})
+check("bc bukan admin ditolak", any("⛔ Akses ditolak" in t for t in buyer_texts(2201)))
+check("bc bukan admin tidak terkirim", not any(t == "halo semua" for (_, t) in SENT))
+SENT.clear()
+b.handle_message({"chat": {"id": b.ADMIN_CHAT_ID}, "from": {"id": b.ADMIN_CHAT_ID}, "text": "/broadcast"})
+check("bc kosong petunjuk", any(t == "Cara pakai: /broadcast <teks>" for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+SENT.clear()
+b.handle_message({"chat": {"id": b.ADMIN_CHAT_ID}, "from": {"id": b.ADMIN_CHAT_ID}, "text": "/broadcast   "})
+check("bc spasi saja petunjuk", any(t == "Cara pakai: /broadcast <teks>" for t in buyer_texts(b.ADMIN_CHAT_ID)))
+reset_data()
+SENT.clear()
+_now = int(time.time())
+b.save_orders([
+    {"order_id": "TN-20261209-001", "buyer_chat_id": 2210, "referral_code": "TRTN-BC1", "quantity": 10, "price": 10000, "status": "done", "created_at": _now},
+    {"order_id": "TN-20261209-002", "buyer_chat_id": 2211, "referral_code": "TRTN-BC2", "quantity": 30, "price": 30000, "status": "working", "created_at": _now},
+    {"order_id": "TN-20261209-003", "buyer_chat_id": b.ADMIN_CHAT_ID, "referral_code": "TRTN-BC3", "quantity": 10, "price": 10000, "status": "done", "created_at": _now},
+])
+b.add_queue_waiter(2210)   # duplikat dengan pembeli 2210
+b.add_queue_waiter(2212)
+b.add_pause_waiter(2213)
+b.set_entry_hold(2214, 2214, 10)
+b.handle_message({"chat": {"id": b.ADMIN_CHAT_ID}, "from": {"id": b.ADMIN_CHAT_ID}, "text": "/broadcast Layanan buka lagi ya!"})
+check("bc terkirim ke semua kontak", all(any(t == "Layanan buka lagi ya!" for t in buyer_texts(c)) for c in (2210, 2211, 2212, 2213, 2214)), str(SENT))
+check("bc duplikat sekali", sum(1 for (c, t) in SENT if c == 2210 and t == "Layanan buka lagi ya!") == 1)
+check("bc admin tidak ikut", not any(t == "Layanan buka lagi ya!" for t in buyer_texts(b.ADMIN_CHAT_ID)))
+check("bc ringkasan benar", any(t == "Broadcast terkirim ke 5 orang, 0 gagal." for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+# satu penerima gagal -> tetap lanjut, dihitung gagal
+reset_data()
+b.save_orders([
+    {"order_id": "TN-20261209-001", "buyer_chat_id": 2220, "referral_code": "TRTN-BC1", "quantity": 10, "price": 10000, "status": "done", "created_at": _now},
+    {"order_id": "TN-20261209-002", "buyer_chat_id": 2221, "referral_code": "TRTN-BC2", "quantity": 10, "price": 10000, "status": "done", "created_at": _now},
+])
+_orig_tg = b.tg_call
+def _flaky_tg_call(method, params=None, timeout=30):
+    if method == "sendMessage" and (params or {}).get("chat_id") == 2221:
+        return {"ok": False, "description": "bot diblokir"}
+    return _orig_tg(method, params, timeout)
+b.tg_call = _flaky_tg_call
+try:
+    SENT.clear()
+    b.handle_message({"chat": {"id": b.ADMIN_CHAT_ID}, "from": {"id": b.ADMIN_CHAT_ID}, "text": "/broadcast Tes gagal satu"})
+finally:
+    b.tg_call = _orig_tg
+check("bc gagal satu tetap kirim lain", any(t == "Tes gagal satu" for t in buyer_texts(2220)))
+check("bc gagal satu tidak terkirim", not any(t == "Tes gagal satu" for t in buyer_texts(2221)))
+check("bc gagal satu ringkasan", any(t == "Broadcast terkirim ke 1 orang, 1 gagal." for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
 
 # grep: pesan reservasi giliran dan fungsi promosi tidak ada lagi
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "topnod_bot.py")).read()
