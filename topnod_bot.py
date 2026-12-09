@@ -96,6 +96,22 @@ def log(msg):
 def wib_today():
     return time.strftime("%Y-%m-%d", time.gmtime(time.time() + WIB))
 
+# Hari kerja TopNod mulai jam 12:00 siang WIB (Sendy mulai garap jam
+# 12 siang), jadi "hari ini" untuk slot/kode/order adalah 12:00 siang
+# sampai 12:00 siang besok, BUKAN 00:00-23:59. Contoh: order jam 11:00
+# pagi masih hari kerja kemarin, order jam 12:00 siang sudah hari baru.
+DAY_START_HOUR = 12
+
+def business_day(ts=None):
+    """Tanggal hari kerja (YYYY-MM-DD) untuk satu timestamp: WIB
+    dikurangi 12 jam, jadi 00:00-11:59 WIB masih hari kemarin."""
+    if ts is None:
+        ts = time.time()
+    return time.strftime("%Y-%m-%d", time.gmtime(int(ts) + WIB - DAY_START_HOUR * 3600))
+
+def business_today():
+    return business_day()
+
 def wib_str(ts, fmt="%d %b %H:%M"):
     return time.strftime(fmt, time.gmtime(ts + WIB))
 
@@ -757,12 +773,12 @@ ACTIVE_STATUSES = ("queued", "awaiting_karuhun", "working")
 SLOT_STATUSES = ("queued", "awaiting_karuhun", "working", "done")
 
 def orders_today(orders=None):
-    today = wib_today()
+    today = business_today()
     out = []
     for o in (orders if orders is not None else load_orders()):
         if not isinstance(o, dict):
             continue
-        if time.strftime("%Y-%m-%d", time.gmtime(int(o.get("created_at") or 0) + WIB)) == today:
+        if business_day(int(o.get("created_at") or 0)) == today:
             out.append(o)
     return out
 
@@ -778,7 +794,7 @@ def stock_line(orders=None):
     return "Sisa stock: %d %s" % (rem, "✅" if rem > 0 else "❌")
 
 def next_order_id(orders=None):
-    today = wib_today()
+    today = business_today()
     n = 1
     for o in orders_today(orders):
         n += 1
@@ -828,7 +844,7 @@ def create_order(chat_id, user_id, referral_code, quantity=10, orders=None):
                           "Tekan 🛒 Order untuk masuk antrean — bot kabari begitu kunci terbuka, siapa cepat dia dapat." % censored_buyer_label(act.get("buyer_chat_id"), act))
         orders = load_orders() if orders is None else orders
         if slots_remaining(orders) <= 0:
-            return None, "Stock hari ini sudah habis (5 order/hari). Coba lagi besok, ya."
+            return None, "Stock hari ini sudah habis (5 order/hari). Coba lagi setelah jam 12:00 siang besok, ya."
         today = orders_today(orders)
         for o in today:
             if o.get("status") in SLOT_STATUSES and (o.get("referral_code") or "").strip().lower() == code.lower():
@@ -1096,7 +1112,7 @@ def info_text():
     return ("ℹ️ Info — Open Jasa Reff Topnod\n\n"
             "%s\n\n"
             "💰 Rp1.000/reff: 10 reff = Rp10.000, 30 reff = Rp30.000.\n"
-            "🎟️ Admin hanya menerima 5 order per hari, 1 kode referral = 1 order/hari, reset besok.\n"
+            "🎟️ Admin hanya menerima 5 order per hari, 1 kode referral = 1 order/hari, reset jam 12:00 siang besok.\n"
             "⏱️ Estimasi pengerjaan 1-2 jam (estimasi saja, bukan janji pasti).\n"
             "📋 Antrean: satu order dikerjakan sampai selesai, baru lanjut "
             "berikutnya. Kalau ada order lain sedang dikerjakan, kamu masuk "
@@ -1104,10 +1120,10 @@ def info_text():
             "💳 Bayar pakai QRIS otomatis (ShopeePay).\n\n"
             "Cara order: tekan 🛒 Order, pilih jumlah, lalu kirim kode referral TopNod kamu.\n\n"
             "📜 Syarat & Ketentuan\n"
-            "1. 1 kode referral = 1 order per hari, reset besok.\n"
+            "1. 1 kode referral = 1 order per hari, reset jam 12:00 siang besok.\n"
             "2. Maksimal 30 referral per 1 kode referral per hari.\n"
             "3. Pilihan order: 10 reff Rp10.000 atau 30 reff Rp30.000.\n"
-            "4. Admin hanya menerima 5 order per hari; kalau habis, coba lagi besok.\n"
+            "4. Admin hanya menerima 5 order per hari; kalau habis, coba lagi setelah jam 12:00 siang besok.\n"
             "5. Kode referral harus diawali TRTN.\n"
             "6. Order dikerjakan satu per satu sesuai antrean; pembeli bayar "
             "saat gilirannya tiba.\n"
