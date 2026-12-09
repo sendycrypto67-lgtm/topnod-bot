@@ -30,6 +30,10 @@ USERS_FILE = os.path.join(BASE_DIR, "users.json")
 PAUSED_FILE = os.path.join(BASE_DIR, "paused.json")
 PAUSE_WAITERS_FILE = os.path.join(BASE_DIR, "pause_waiters.json")
 MAX_PAUSE_WAITERS = 500
+QUEUE_WAITERS_FILE = os.path.join(BASE_DIR, "queue_waiters.json")
+MAX_QUEUE_WAITERS = 500
+ENTRY_HOLD_FILE = os.path.join(BASE_DIR, "entry_hold.json")
+TNOD_ENTRY_WINDOW = 600  # kunci 10 menit untuk kirim kode referral
 PID_FILE = os.path.join(BASE_DIR, "topnod_bot.pid")
 
 PRICE_PER_REF = 1000
@@ -231,7 +235,118 @@ def notify_pause_waiters():
     save_pause_waiters(remaining)
     log("kabar buka ke %d penunggu jeda" % sent)
     return sent
-    return bool(value)
+
+# ---------------------------------------------------------------- kunci entry 10 menit + penunggu antrean
+def load_entry_hold():
+    """Kunci entry yang sedang dipegang satu pembeli (persisten di file,
+    selamat dari restart bot). Balik dict atau None."""
+    data = _load_json_with_backup(ENTRY_HOLD_FILE, {})
+    if isinstance(data, dict) and data.get("chat_id"):
+        return data
+    return None
+
+def save_entry_hold(entry):
+    _save_json(ENTRY_HOLD_FILE, entry or {})
+
+def clear_entry_hold():
+    _save_json(ENTRY_HOLD_FILE, {})
+
+def set_entry_hold(chat_id, user_id, quantity=None):
+    """Pegang kunci 10 menit untuk satu pembeli. Tanpa dobel dengan
+    antrean: pemegang entry dikeluarkan dari daftar penunggu."""
+    with DATA_LOCK:
+        remove_queue_waiter(chat_id)
+        entry = {"chat_id": int(chat_id), "user_id": int(user_id or chat_id),
+                 "quantity": quantity, "created_at": int(time.time()),
+                 "expires_at": int(time.time()) + TNOD_ENTRY_WINDOW}
+        save_entry_hold(entry)
+        return entry
+
+def entry_remaining(chat_id=None):
+    """Sisa detik kunci entry (0 kalau tidak ada / bukan miliknya)."""
+    entry = load_entry_hold()
+    if not entry:
+        return 0
+    if chat_id is not None and int(entry.get("chat_id") or 0) != int(chat_id):
+        return 0
+    return max(0, int(entry.get("expires_at") or 0) - int(time.time()))
+
+def _entry_status(chat_id):
+    """Sweep dulu, lalu nilai kunci milik chat_id. Balik salah satu:
+    "ok" (pegang kunci berlaku), "expired" (sudah habis dan sudah
+    dikabari sweep), "none" (tidak pegang kunci)."""
+    expired = sweep_entry_hold()
+    if expired is not None and int(expired) == int(chat_id):
+        return "expired"
+    entry = load_entry_hold()
+    if entry and int(entry.get("chat_id") or 0) == int(chat_id):
+        if int(entry.get("expires_at") or 0) > int(time.time()):
+            return "ok"
+        return "expired"
+    return "none"
+
+def load_queue_waiters():
+    """Penunggu antrean: pembeli yang ketuk Order saat giliran penuh,
+    menunggu dikabari. List dict {chat_id, user_id, at}."""
+    data = _load_json_with_backup(QUEUE_WAITERS_FILE, [])
+    out = []
+    for w in (data or []):
+        if isinstance(w, dict) and w.get("chat_id"):
+            out.append({"chat_id": int(w["chat_id"]),
+                        "user_id": int(w.get("user_id") or w["chat_id"]),
+                        "at": int(w.get("at") or 0)})
+        elif isinstance(w, int):
+            out.append({"chat_id": w, "user_id": w, "at": 0})
+    return out
+
+def save_queue_waiters(waiters):
+    _save_json(QUEUE_WAITERS_FILE, list(waiters))
+
+def add_queue_waiter(chat_id, user_id=None):
+    """Catat penunggu antrean. Tanpa duplikat, admin tidak dicatat,
+    dibatasi MAX_QUEUE_WAITERS."""
+    if chat_id is None:
+        return False
+    try:
+        cid = int(chat_id)
+    except Exception:
+        return False
+    if cid == ADMIN_CHAT_ID:
+        return False
+    with DATA_LOCK:
+        waiters = load_queue_waiters()
+        if any(w["chat_id"] == cid for w in waiters):
+            return False
+        if len(waiters) >= MAX_QUEUE_WAITERS:
+            return False
+        waiters.append({"chat_id": cid, "user_id": int(user_id or cid),
+                        "at": int(time.time())})
+        save_queue_waiters(waiters)
+        return True
+
+def remove_queue_waiter(chat_id):
+    try:
+        cid = int(chat_id)
+    except Exception:
+        return False
+    with DATA_LOCK:
+        waiters = load_queue_waiters()
+        new = [w for w in waiters if w["chat_id"] != cid]
+        if len(new) == len(waiters):
+            return False
+        save_queue_waiters(new)
+        return True
+
+def queue_waiter_position(chat_id):
+    """Posisi antrean penunggu (1 = paling depan), -1 kalau bukan penunggu."""
+    try:
+        cid = int(chat_id)
+    except Exception:
+        return -1
+    for i, w in enumerate(load_queue_waiters()):
+        if w["chat_id"] == cid:
+            return i + 1
+    return -1
 
 def get_offset():
     return int((_load_json(OFFSET_FILE, {}) or {}).get("offset") or 0)
@@ -547,6 +662,12 @@ def create_order(chat_id, user_id, referral_code, quantity=10, orders=None):
             return None, "Pilih jumlah 10 atau 30 reff."
         if is_paused():
             return None, "Layanan sedang jeda/istirahat. Coba lagi nanti, ya."
+        act = active_order(orders)
+        if act is not None:
+            if int(act.get("buyer_chat_id") or 0) == int(chat_id):
+                return None, "Kamu sudah punya order yang sedang diproses (%s). Tunggu sampai selesai ya." % act.get("order_id")
+            return None, ("⏳ Ada order lain yang sedang dikerjakan/dibayar. "
+                          "Tekan 🛒 Order untuk masuk antrean — bot kabari begitu giliranmu tiba.")
         orders = load_orders() if orders is None else orders
         if slots_remaining(orders) <= 0:
             return None, "Slot hari ini sudah habis (5 order/hari). Coba lagi besok, ya."
@@ -648,6 +769,87 @@ def advance_queue():
             return nxt
         return None
 
+def maybe_promote_waiter():
+    """Kalau giliran kosong (tidak ada order aktif/antrean order,
+    tidak ada pemegang entry), beri penunggu antrean pertama entry
+    10 menit dan kabari dia + admin. Penunggu DIKONSUMSI jadi entry,
+    bukan hold terpisah — tidak boleh dobel hold. Balik chat_id yang
+    dipromosikan atau None."""
+    with DATA_LOCK:
+        if is_paused():
+            return None
+        if active_order():
+            return None
+        orders = load_orders()
+        if any(isinstance(o, dict) and o.get("status") == "queued" for o in orders):
+            return None
+        if load_entry_hold():
+            return None
+        waiters = load_queue_waiters()
+        if not waiters:
+            return None
+        first = waiters[0]
+        save_queue_waiters(waiters[1:])
+        entry = {"chat_id": int(first["chat_id"]),
+                 "user_id": int(first.get("user_id") or first["chat_id"]),
+                 "quantity": None, "created_at": int(time.time()),
+                 "expires_at": int(time.time()) + TNOD_ENTRY_WINDOW}
+        save_entry_hold(entry)
+        try:
+            send_message(entry["chat_id"],
+                         "🎉 Giliran kamu tiba!\n\n"
+                         "Sekarang kamu pegang kunci 10 menit untuk kirim kode referral.\n"
+                         "Tekan 🛒 Order, pilih jumlah (10 atau 30 reff), lalu kirim kode referral kamu ya.\n"
+                         "Contoh: TRTN1_EPYLE63BT\n"
+                         "Kalau lewat 10 menit, kunci lepas dan giliran pindah ke antrean berikutnya.",
+                         reply_markup=start_keyboard())
+        except Exception:
+            pass
+        remaining = load_queue_waiters()
+        try:
+            send_message(ADMIN_CHAT_ID, "🎉 Penunggu antrean sudah dikabari gilirannya tiba dan pegang kunci 10 menit. Sisa penunggu: %d." % len(remaining))
+        except Exception:
+            pass
+        log("promosi penunggu %s ke entry" % entry["chat_id"])
+        return entry["chat_id"]
+
+def sweep_entry_hold():
+    """Kedaluarsa kunci entry 10 menit: hapus entry + state kode
+    pemegang, kabari pemegang, promosikan penunggu pertama. Beku
+    saat jeda (entry tidak kedaluwarsa selama layanan dijeda).
+    Balik chat_id yang kedaluwarsa atau None."""
+    with DATA_LOCK:
+        if is_paused():
+            return None
+        entry = load_entry_hold()
+        if not entry:
+            return None
+        if int(time.time()) < int(entry.get("expires_at") or 0):
+            return None
+        holder = entry.get("chat_id")
+        clear_entry_hold()
+        users = load_users()
+        if str(holder) in users:
+            users.pop(str(holder), None)
+            save_users(users)
+        try:
+            send_message(holder,
+                         "⏰ Waktu 10 menit untuk kirim kode referral sudah habis, kuncimu lepas. Tekan 🛒 Order lagi kalau mau antre.",
+                         reply_markup=start_keyboard())
+        except Exception:
+            pass
+        log("entry %s kedaluwarsa" % holder)
+        maybe_promote_waiter()
+        return holder
+
+def advance_turn():
+    """Majukan giliran: order queued -> QRIS dulu; kalau tidak ada,
+    promosikan penunggu antrean pertama ke entry 10 menit."""
+    advanced = advance_queue()
+    if advanced is None:
+        maybe_promote_waiter()
+    return advanced
+
 
 def karuhun_poll_once():
     """Satu putaran cek bayar order awaiting_karuhun. Cek bayar DULU,
@@ -700,7 +902,7 @@ def karuhun_poll_once():
                              "⏰ QRIS order %s sudah kedaluwarsa (15 menit) dan belum dibayar. Order ditutup. Silakan order lagi kalau slot masih ada." % o["order_id"])
                 send_message(ADMIN_CHAT_ID, "⏰ Order %s kedaluwarsa (tidak dibayar)." % o["order_id"])
                 log("karuhun poll %s kedaluwarsa" % o["order_id"])
-                advance_queue()
+                advance_turn()
         except Exception as e:
             log("karuhun poll error: %s" % e)
 
@@ -765,7 +967,8 @@ def info_text():
             "10. Layanan bisa dijeda sementara saat admin istirahat; order "
             "yang sudah masuk tetap aman dan lanjut setelah jeda dibuka. "
             "Pembeli yang mencoba order saat jeda akan dikabari begitu layanan buka lagi.\n"
-            "11. Pembeli hanya diminta kode referral, tidak diminta data pribadi lain." % PRODUCT_NAME)
+            "11. Pembeli hanya diminta kode referral, tidak diminta data pribadi lain.\n"
+            "12. Ketuk Order langsung pegang kunci 10 menit untuk kirim kode; kalau habis, kunci lepas otomatis dan giliran pindah ke antrean berikutnya. Order yang belum dibayar bisa dibatalkan dengan /batal atau /cancel." % PRODUCT_NAME)
 
 def my_orders_text(chat_id):
     mine = [o for o in load_orders() if o.get("buyer_chat_id") == chat_id]
@@ -783,18 +986,32 @@ def my_orders_text(chat_id):
             o.get("progress") or 0, o.get("quantity") or 10, html.escape(o.get("referral_code") or "")))
     return "\n".join(lines)
 
+PAID_PANEL_STATUSES = ("working", "done", "refunded")
+
+def unpaid_holding_orders(orders=None):
+    """Order belum bayar yang menahan giliran/antrean (queued dan
+    awaiting_karuhun). Tetap menahan slot + giliran selama QRIS
+    berlaku, tapi TIDAK tampil di daftar order panel admin."""
+    return [o for o in (orders if orders is not None else load_orders())
+            if isinstance(o, dict) and o.get("status") in ("queued", "awaiting_karuhun")]
+
 def admin_text():
     orders = orders_today()
     lines = ["🛠 Panel Admin — TopNod\n",
              "Layanan: %s\n" % ("⏸ JEDA/istirahat" if is_paused() else "✅ Buka"),
              "Sisa slot hari ini: %d dari 5\n" % slots_remaining(orders)]
-    act = [o for o in orders if o.get("status") in ACTIVE_STATUSES]
-    act.sort(key=lambda o: int(o.get("created_at") or 0))
-    if not act:
-        lines.append("Tidak ada order aktif hari ini.")
-    for i, o in enumerate(act):
-        pos = "▶️ sedang dikerjakan/dibayar" if i == 0 else "⏳ antrean #%d" % i
-        lines.append("\n%s — %s — %s" % (o.get("order_id"), o.get("status"), pos))
+    unpaid = unpaid_holding_orders(orders)
+    if unpaid:
+        exps = [int(o.get("karuhun_expired_at") or 0) for o in unpaid if o.get("karuhun_expired_at")]
+        exp_txt = ("QRIS berlaku sampai %s" % wib_str(min(exps), "%H:%M")) if exps else "menunggu bayar"
+        lines.append("\n⏳ %d order menunggu bayar (%s)" % (len(unpaid), exp_txt))
+    paid = [o for o in orders if o.get("status") in PAID_PANEL_STATUSES]
+    paid.sort(key=lambda o: int(o.get("created_at") or 0))
+    if not paid:
+        lines.append("\nTidak ada order yang sudah dibayar hari ini.")
+    labels = {"working": "🔧 dikerjakan", "done": "✅ selesai", "refunded": "↩️ refund"}
+    for o in paid:
+        lines.append("\n%s — %s" % (o.get("order_id"), labels.get(o.get("status"), o.get("status"))))
         lines.append("Kode: %s | %d reff | Progres: %s/%s | Rp%s" % (
             o.get("referral_code") or "-", o.get("quantity") or 10,
             o.get("progress") or 0, o.get("quantity") or 10,
@@ -806,14 +1023,16 @@ def admin_text():
 
 def admin_keyboard():
     orders = orders_today()
-    act = [o for o in orders if o.get("status") in ACTIVE_STATUSES]
-    act.sort(key=lambda o: int(o.get("created_at") or 0))
+    working = [o for o in orders if o.get("status") == "working"]
+    working.sort(key=lambda o: int(o.get("created_at") or 0))
     rows = []
     if is_paused():
         rows.append([("▶️ Buka layanan", "unpause")])
     else:
         rows.append([("⏸ Jeda layanan", "pause")])
-    for o in act:
+    if unpaid_holding_orders(orders):
+        rows.append([("❌ Batalkan order", "cancel_unpaid")])
+    for o in working:
         oid = o.get("order_id")
         qty = int(o.get("quantity") or 10)
         rows.append([("▶️ Mulai %s" % oid, "mulai:%s" % oid)])
@@ -841,14 +1060,18 @@ def handle_admin(chat_id):
         return
     send_message(chat_id, admin_text(), reply_markup=admin_keyboard())
 
-def ask_quantity(chat_id):
-    if is_paused():
-        add_pause_waiter(chat_id)
-        send_message(chat_id,
-                     "⏸ Layanan sedang jeda/istirahat. Order baru belum bisa dibuat.\n\n"
-                     "Kamu akan dikabari begitu layanan buka lagi, jadi tidak perlu bolak-balik cek.",
-                     reply_markup=start_keyboard())
-        return
+def _turn_busy(orders=None):
+    """True kalau giliran sedang dipegang orang lain: ada order aktif
+    (awaiting_karuhun/working) atau entry 10 menit milik orang lain.
+    Order queued saja tidak menghalangi — dia akan maju duluan secara FIFO."""
+    if active_order(orders):
+        return True
+    entry = load_entry_hold()
+    if entry:
+        return True
+    return False
+
+def _show_qty_picker(chat_id):
     send_message(chat_id,
                  "🛒 Order — Open Jasa Reff Topnod\n\n"
                  "Pilih jumlah reff (Rp1.000/reff):",
@@ -857,7 +1080,81 @@ def ask_quantity(chat_id):
                      [("30 reff — Rp30.000", "qty:30")],
                  ]))
 
+def ask_quantity(chat_id):
+    sweep_entry_hold()
+    if is_paused():
+        add_pause_waiter(chat_id)
+        send_message(chat_id,
+                     "⏸ Layanan sedang jeda/istirahat. Order baru belum bisa dibuat.\n\n"
+                     "Kamu akan dikabari begitu layanan buka lagi, jadi tidak perlu bolak-balik cek.",
+                     reply_markup=start_keyboard())
+        return
+    orders = load_orders()
+    mine_active = [o for o in orders if isinstance(o, dict) and o.get("buyer_chat_id") == chat_id and o.get("status") in ("awaiting_karuhun", "working")]
+    if mine_active:
+        mine_active.sort(key=lambda o: int(o.get("created_at") or 0))
+        send_message(chat_id,
+                     "🔧 Order kamu %s sedang diproses, progres dilaporkan per 5 ya." % mine_active[0].get("order_id"),
+                     reply_markup=start_keyboard())
+        return
+    mine_queued = [o for o in orders if isinstance(o, dict) and o.get("buyer_chat_id") == chat_id and o.get("status") == "queued"]
+    if mine_queued:
+        pos = queue_position(mine_queued[0], orders)
+        if pos <= 0:
+            txt = "⏳ Order kamu sudah di depan antrean, giliranmu segera tiba. Bot kabari begitu giliranmu tiba ya."
+        else:
+            txt = "⏳ Order kamu masih di antrean #%d. Bot kabari begitu giliranmu tiba ya." % pos
+        send_message(chat_id, txt, reply_markup=start_keyboard())
+        return
+    entry = load_entry_hold()
+    if entry and int(entry.get("chat_id") or 0) == int(chat_id):
+        if not entry.get("picker_shown"):
+            entry["picker_shown"] = True
+            save_entry_hold(entry)
+            _show_qty_picker(chat_id)
+            return
+        mins = max(1, -(-entry_remaining(chat_id) // 60))
+        send_message(chat_id,
+                     "⏳ Kamu masih pegang kunci, sisa %d menit untuk kirim kode referral.\nKirim kodenya sekarang ya — contoh: TRTN1_EPYLE63BT." % mins,
+                     reply_markup=start_keyboard())
+        return
+    pos = queue_waiter_position(chat_id)
+    if pos > 0:
+        send_message(chat_id,
+                     "⏳ Kamu masih di antrean #%d. Bot kabari begitu giliranmu tiba, jadi tidak perlu bolak-balik cek ya." % pos,
+                     reply_markup=start_keyboard())
+        return
+    if _turn_busy(orders):
+        add_queue_waiter(chat_id, chat_id)
+        pos = queue_waiter_position(chat_id)
+        send_message(chat_id,
+                     "⏳ Ada order lain yang sedang dikerjakan. Kamu masuk antrean #%d — bot kabari begitu giliranmu tiba, tidak perlu bayar dulu." % pos,
+                     reply_markup=start_keyboard())
+        return
+    set_entry_hold(chat_id, chat_id)
+    entry = load_entry_hold()
+    if entry:
+        entry["picker_shown"] = True
+        save_entry_hold(entry)
+    _show_qty_picker(chat_id)
+
 def ask_referral(chat_id, quantity):
+    if is_paused():
+        send_message(chat_id,
+                     "⏸ Layanan sedang jeda/istirahat. Order baru belum bisa dibuat, coba lagi nanti, ya.",
+                     reply_markup=start_keyboard())
+        return
+    st = _entry_status(chat_id)
+    if st == "expired":
+        return  # sweep sudah kabari waktu habis
+    if st != "ok":
+        send_message(chat_id,
+                     "⏰ Kuncimu sudah habis atau belum pegang kunci. Tekan 🛒 Order dulu untuk pegang kunci 10 menit ya.",
+                     reply_markup=start_keyboard())
+        return
+    entry = load_entry_hold()
+    entry["quantity"] = int(quantity)
+    save_entry_hold(entry)
     users = load_users()
     users[str(chat_id)] = {"awaiting_code": True, "quantity": int(quantity)}
     save_users(users)
@@ -866,19 +1163,54 @@ def ask_referral(chat_id, quantity):
                  "Kirim kode referral TopNod kamu (teks).\n"
                  "Contoh: TRTN1_EPYLE63BT\n"
                  "Admin akan daftarkan %d akun pakai kode itu, progres dilaporkan per 5.\n\n"
+                 "⏳ Kamu punya 10 menit untuk kirim kode.\n"
                  "Ketik /batal untuk batal." % (
                      quantity, "{:,}".format(quantity * PRICE_PER_REF).replace(",", "."),
                      quantity))
 
 def handle_referral_code(chat_id, user_id, code):
     users = load_users()
-    state = users.pop(str(chat_id), None) or {}
-    save_users(users)
-    quantity = int(state.get("quantity") or 10)
+    state = users.get(str(chat_id)) or {}
+    in_flow = bool(state.get("awaiting_code"))
+    if not is_paused():
+        expired = sweep_entry_hold()
+        if expired is not None and int(expired) == int(chat_id):
+            return  # sweep sudah kabari waktu habis + promosikan penunggu
+    pos = queue_waiter_position(chat_id)
+    if pos > 0:
+        send_message(chat_id,
+                     "⏳ Kamu masih di antrean #%d. Nanti begitu giliranmu tiba bot kabari, baru kirim kode itu ya." % pos,
+                     reply_markup=start_keyboard())
+        return
+    if not in_flow:
+        # Kode dikirim tanpa alur: beri panduan, bukan fallback /start.
+        if (code or "").strip().upper().startswith("TRTN"):
+            send_message(chat_id,
+                         "Kamu mengirim kode referral, tapi belum mulai order. Tekan 🛒 Order, pilih jumlah, lalu kirim kode itu lagi ya.",
+                         reply_markup=start_keyboard())
+        else:
+            send_message(chat_id,
+                         "Kode referral TopNod biasanya diawali TRTN (contoh: TRTN1_EPYLE63BT). Cek lagi kodenya, ya — kemungkinan salah ketik atau bukan kode referral TopNod.",
+                         reply_markup=start_keyboard())
+        return
+    entry = load_entry_hold()
+    if not entry or int(entry.get("chat_id") or 0) != int(chat_id):
+        users.pop(str(chat_id), None)
+        save_users(users)
+        send_message(chat_id,
+                     "⏰ Waktu 10 menit untuk kirim kode sudah habis. Tekan 🛒 Order lagi untuk antre.",
+                     reply_markup=start_keyboard())
+        return
+    quantity = int(state.get("quantity") or entry.get("quantity") or 10)
     order, err = create_order(chat_id, user_id, code, quantity)
     if err:
-        send_message(chat_id, "❌ %s" % err, reply_markup=start_keyboard())
+        # Kode ditolak: kunci + kesempatan kirim ulang TETAP berlaku
+        # sampai window 10 menit habis — state tidak dihapus.
+        send_message(chat_id, "❌ %s\n\nKamu masih bisa kirim kode lain selama sisa waktu kunci ya." % err, reply_markup=start_keyboard())
         return
+    users.pop(str(chat_id), None)
+    save_users(users)
+    clear_entry_hold()
     pos = queue_position(order)
     if pos <= 0 and order.get("status") == "queued":
         # Tidak ada order aktif: langsung giliran, terbitkan QRIS.
@@ -946,7 +1278,7 @@ def admin_action(action, order_id, chat_id, step_arg=None):
         send_message(buyer, "✅ Selesai! Order %s: %d/%d akun sudah didaftarkan pakai kode referral kamu. Terima kasih! 🎉" % (order_id, qty, qty))
         send_message(chat_id, "✅ Order %s selesai (%d/%d)." % (order_id, qty, qty))
         log("order %s selesai" % order_id)
-        advance_queue()
+        advance_turn()
     elif action == "refund":
         if o.get("status") not in ACTIVE_STATUSES:
             send_message(chat_id, "Order %s sudah tidak aktif, tidak bisa refund." % order_id)
@@ -956,7 +1288,100 @@ def admin_action(action, order_id, chat_id, step_arg=None):
         send_message(buyer, "↩️ Order %s dibatalkan dan dana dikembalikan admin. Terima kasih atas pengertiannya." % order_id)
         send_message(chat_id, "↩️ Order %s ditandai refunded, pembeli sudah dikabari." % order_id)
         log("order %s refunded (admin)" % order_id)
-        advance_queue()
+        advance_turn()
+
+def _clear_buyer_flow_state(chat_id):
+    """Hapus kunci entry + state isi kode milik pembeli (tanpa majukan antrean)."""
+    entry = load_entry_hold()
+    if entry and int(entry.get("chat_id") or 0) == int(chat_id):
+        clear_entry_hold()
+    users = load_users()
+    if str(chat_id) in users:
+        users.pop(str(chat_id), None)
+        save_users(users)
+
+def cancel_unpaid_order(order, actor="buyer"):
+    """Batalkan order BELUM BAYAR (queued/awaiting_karuhun) secara nyata:
+    status jadi cancelled (slot + kunci kode hari itu lepas), antrean
+    maju. Kalau QRIS sudah terbit, CEK DULU ke Karuhun: kalau sudah
+    dibayar, JANGAN batalkan. Balik (ok, teks_untuk_peminta). Pesan ke
+    pembeli dikirim dari sini kalau berhasil."""
+    with DATA_LOCK:
+        fresh = find_order(load_orders(), order.get("order_id"))
+        if not fresh:
+            return False, "Order tidak ditemukan."
+        order = fresh
+        oid = order.get("order_id")
+        if order.get("status") == "working":
+            if actor == "admin":
+                return False, ("Order %s sudah dibayar dan sedang dikerjakan — tidak bisa dibatalkan. Pakai Refund kalau memang harus dikembalikan." % oid)
+            return False, ("Order %s sudah dibayar dan sedang dikerjakan admin, tidak bisa dibatalkan. Hubungi admin kalau ada kendala." % oid)
+        if order.get("status") not in ("queued", "awaiting_karuhun"):
+            return False, "Order %s sudah tidak aktif, tidak bisa dibatalkan." % oid
+        if order.get("status") == "awaiting_karuhun" and order.get("karuhun_token"):
+            state, _txid, _amt = karuhun_check_any_paid(order)
+            if state == "paid":
+                if actor == "admin":
+                    return False, ("Order %s ternyata sudah dibayar — tidak bisa dibatalkan. Pakai Refund kalau memang harus dikembalikan." % oid)
+                return False, ("Pembayaran order %s sudah masuk dan sedang diproses, jadi tidak bisa dibatalkan. Hubungi admin kalau ada kendala." % oid)
+            if state == "unknown":
+                if actor == "admin":
+                    return False, "Status pembayaran order %s belum bisa dipastikan. Coba lagi sebentar lagi." % oid
+                return False, ("Status pembayaran order %s belum bisa dipastikan sekarang. Coba lagi sebentar lagi, atau hubungi admin." % oid)
+        order["status"] = "cancelled"
+        order["cancelled_at"] = int(time.time())
+        save_one_order(order)
+        buyer = order.get("buyer_chat_id")
+        if actor == "admin":
+            send_message(buyer, "❌ Order %s dibatalkan admin. Slot dan kode referral kamu sudah bebas." % oid)
+        else:
+            send_message(buyer, "✅ Order %s dibatalkan. Slot dan kode referral kamu sudah bebas — silakan order lagi kalau mau." % oid)
+        log("order %s dibatalkan (%s)" % (oid, actor))
+        advance_turn()
+        return True, "CANCELLED"
+
+def cancel_buyer_order(chat_id):
+    """/batal dan /cancel milik pembeli. Balik teks balasan untuk pembeli."""
+    with DATA_LOCK:
+        orders = load_orders()
+        mine = [o for o in orders if isinstance(o, dict) and o.get("buyer_chat_id") == chat_id and o.get("status") in ("queued", "awaiting_karuhun")]
+        if mine:
+            mine.sort(key=lambda o: int(o.get("created_at") or 0))
+            ok, text = cancel_unpaid_order(mine[0], actor="buyer")
+            if ok:
+                _clear_buyer_flow_state(chat_id)
+            return text
+        working = [o for o in orders if isinstance(o, dict) and o.get("buyer_chat_id") == chat_id and o.get("status") == "working"]
+        if working:
+            return "🔧 Order %s sudah dibayar dan sedang dikerjakan admin, tidak bisa dibatalkan. Hubungi admin kalau ada kendala." % working[0].get("order_id")
+        entry = load_entry_hold()
+        had_entry = bool(entry and int(entry.get("chat_id") or 0) == int(chat_id))
+        users = load_users()
+        had_state = users.pop(str(chat_id), None) is not None
+        if had_state:
+            save_users(users)
+        if had_entry:
+            clear_entry_hold()
+            advance_turn()
+            return "Order dibatalkan. Tekan 🛒 Order kalau mau mulai lagi."
+        if had_state:
+            return "Order dibatalkan. Tekan 🛒 Order kalau mau mulai lagi."
+        if remove_queue_waiter(chat_id):
+            return "✅ Kamu sudah keluar dari antrean. Tekan 🛒 Order kalau mau antre lagi."
+        return "Tidak ada order aktif yang bisa dibatalkan. Tekan 🛒 Order kalau mau mulai."
+
+def admin_cancel_order(order_id, chat_id):
+    """Tombol 'Batalkan order' di panel admin: hanya untuk order BELUM
+    BAYAR. Order working ditolak dan diarahkan pakai Refund."""
+    order = find_order(load_orders(), order_id)
+    if not order:
+        send_message(chat_id, "Order %s tidak ditemukan." % order_id)
+        return
+    ok, text = cancel_unpaid_order(order, actor="admin")
+    if ok:
+        send_message(chat_id, "❌ Order %s dibatalkan. Sisa slot hari ini: %d dari 5. Pembeli sudah dikabari." % (order_id, slots_remaining()))
+    else:
+        send_message(chat_id, text)
 
 def handle_callback(cb):
     data = cb.get("data") or ""
@@ -1004,9 +1429,24 @@ def handle_callback(cb):
         except Exception:
             pass
         try:
-            advance_queue()
+            sweep_entry_hold()
+            advance_turn()
         except Exception as e:
-            log("advance_queue setelah buka gagal: %s" % e)
+            log("advance setelah buka gagal: %s" % e)
+    elif data == "cancel_unpaid":
+        if chat_id != ADMIN_CHAT_ID:
+            send_message(chat_id, "⛔ Akses ditolak.")
+            return
+        unpaid = unpaid_holding_orders()
+        if not unpaid:
+            send_message(chat_id, "Tidak ada order menunggu bayar.")
+            return
+        unpaid.sort(key=lambda o: int(o.get("created_at") or 0))
+        admin_cancel_order(unpaid[0].get("order_id"), chat_id)
+        try:
+            edit_message(chat_id, msg_id, admin_text(), reply_markup=admin_keyboard())
+        except Exception:
+            pass
     elif data.startswith("qty:"):
         try:
             qty = int(data.split(":", 1)[1])
@@ -1058,15 +1498,23 @@ def handle_message(msg):
     if text.startswith("/admin"):
         handle_admin(chat_id)
         return
-    if text.startswith("/batal"):
-        users = load_users()
-        users.pop(str(chat_id), None)
-        save_users(users)
-        send_message(chat_id, "Order dibatalkan. Tekan 🛒 Order kalau mau mulai lagi.", reply_markup=start_keyboard())
+    if text.startswith("/batal") or text.startswith("/cancel"):
+        send_message(chat_id, cancel_buyer_order(chat_id), reply_markup=start_keyboard())
         return
     users = load_users()
     if (users.get(str(chat_id)) or {}).get("awaiting_code"):
         handle_referral_code(chat_id, user_id, text)
+        return
+    if text.strip().upper().startswith("TRTN"):
+        pos = queue_waiter_position(chat_id)
+        if pos > 0:
+            send_message(chat_id,
+                         "⏳ Kamu masih di antrean #%d. Nanti begitu giliranmu tiba bot kabari, baru kirim kode itu ya." % pos,
+                         reply_markup=start_keyboard())
+        else:
+            send_message(chat_id,
+                         "Kamu mengirim kode referral, tapi belum mulai order. Tekan 🛒 Order, pilih jumlah, lalu kirim kode itu lagi ya.",
+                         reply_markup=start_keyboard())
         return
     send_message(chat_id, "Tekan /start untuk menu utama.", reply_markup=start_keyboard())
 
@@ -1166,9 +1614,13 @@ def main():
                 time.sleep(5)
             karuhun_poll_once()
             try:
-                advance_queue()
+                sweep_entry_hold()
             except Exception as e:
-                log("advance_queue gagal: %s" % e)
+                log("sweep entry gagal: %s" % e)
+            try:
+                advance_turn()
+            except Exception as e:
+                log("advance_turn gagal: %s" % e)
             now = int(time.time())
             if now - last_reconcile >= RECONCILE_INTERVAL:
                 last_reconcile = now
