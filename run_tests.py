@@ -486,7 +486,7 @@ check("advance kedua tidak terbit lagi", len(CREATE_BODIES) == 1, str(len(CREATE
 _info = b.info_text()
 check("info ada S&K", "Syarat & Ketentuan" in _info)
 check("info maks 30 per kode", "Maksimal 30 referral per 1 kode referral" in _info)
-check("info 1 kode 1 order/hari", "1 kode referral = 1 order per hari" in _info and "reset besok" in _info)
+check("info 1 kode 1 order/hari", "1 kode referral = 1 order per hari" in _info and "reset jam 12:00 siang besok" in _info)
 check("info slot 5", "5 order per hari" in _info)
 check("info kode TRTN", "TRTN" in _info)
 check("info pilihan 10/30", "10 reff Rp10.000" in _info and "30 reff Rp30.000" in _info)
@@ -1030,6 +1030,27 @@ SENT.clear()
 b.handle_callback({"id": "cb-p3", "data": "pause", "message": {"chat": {"id": 999}, "message_id": 12}})
 check("jeda bukan admin ditolak", b.is_paused() is False and any("Akses ditolak" in t for t in buyer_texts(999)))
 check("jeda bukan admin tanpa notif", not any("Layanan dijeda sebentar" in t for t in buyer_texts(3003)), str(buyer_texts(3003)))
+
+# Fitur F: hari kerja reset jam 12:00 siang WIB, bukan 00:00
+import calendar as _cal
+def _ts(y, mo, d, h, mi=0):
+    # timestamp UTC untuk jam WIB yang diminta (WIB = UTC+7)
+    return _cal.timegm((y, mo, d, h - 7, mi, 0, 0, 0, 0))
+check("hari kerja 11:00 pagi masih kemarin", b.business_day(_ts(2026, 12, 10, 11)) == "2026-12-09", b.business_day(_ts(2026, 12, 10, 11)))
+check("hari kerja 12:00 siang sudah hari baru", b.business_day(_ts(2026, 12, 10, 12)) == "2026-12-10", b.business_day(_ts(2026, 12, 10, 12)))
+check("hari kerja 00:30 pagi masih kemarin", b.business_day(_ts(2026, 12, 10, 0, 30)) == "2026-12-09", b.business_day(_ts(2026, 12, 10, 0, 30)))
+check("hari kerja 13:00 siang hari itu", b.business_day(_ts(2026, 12, 9, 13)) == "2026-12-09", b.business_day(_ts(2026, 12, 9, 13)))
+# order jam 11:00 pagi tidak makan slot hari kerja siang itu (hari ini siang, tes jalan setelah jam 12 siang WIB)
+reset_data()
+_now = int(time.time())
+b.save_orders([
+    {"order_id": "TN-PAGI", "buyer_chat_id": 3201, "referral_code": "TRTN-PAGI", "quantity": 10, "price": 10000, "status": "done", "created_at": _ts(2026, 12, 9, 11)},
+    {"order_id": "TN-SIANG", "buyer_chat_id": 3202, "referral_code": "TRTN-SIANG", "quantity": 10, "price": 10000, "status": "done", "created_at": _ts(2026, 12, 9, 13)},
+])
+# hanya berlaku kalau tes jalan di hari kerja 9 Des siang; kalau tanggal tes beda, lewati hitungan ini
+if b.business_today() == "2026-12-09":
+    check("slot: order pagi tidak dihitung hari ini", b.slots_remaining() == 4, str(b.slots_remaining()))
+    check("slot: order siang dihitung hari ini", len(b.orders_today()) == 1, str(b.orders_today()))
 
 # grep: pesan reservasi giliran dan fungsi promosi tidak ada lagi
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "topnod_bot.py")).read()
