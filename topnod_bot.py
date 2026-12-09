@@ -727,6 +727,13 @@ def slots_remaining(orders=None):
     used = sum(1 for o in orders_today(orders) if o.get("status") in SLOT_STATUSES)
     return max(0, DAILY_SLOTS - used)
 
+def stock_line(orders=None):
+    """Baris sisa stock untuk /start dan panel admin, simpel dan jelas:
+    'Sisa stock: 4 ✅' kalau masih ada, 'Sisa stock: 0 ❌' kalau habis.
+    Tanpa 'dari 5' yang membingungkan."""
+    rem = slots_remaining(orders)
+    return "Sisa stock: %d %s" % (rem, "✅" if rem > 0 else "❌")
+
 def next_order_id(orders=None):
     today = wib_today()
     n = 1
@@ -1023,8 +1030,8 @@ def start_text():
             "   • ✨ 10 reff = Rp10.000\n"
             "   • ✨ 30 reff = Rp30.000\n"
             "\n"
-            "🎟️ Stock harian: 5 order per hari\n"
-            "   ✅ Sisa stock hari ini: %d dari 5\n"
+            "🎟️ Admin hanya menerima 5 order per hari\n"
+            "%s\n"
             "\n"
             "⏱️ Estimasi pengerjaan: 1-2 jam\n"
             "\n"
@@ -1034,7 +1041,7 @@ def start_text():
             "📩 1 order = 1 kode referral kamu\n"
             "👤 Admin akan daftarkan akun pakai kode itu\n"
             "📈 Progres dilaporkan per 5 reff" % (
-                slots_remaining(), paused_note))
+                stock_line(), paused_note))
 
 def start_keyboard():
     return url_keyboard([
@@ -1046,7 +1053,7 @@ def info_text():
     return ("ℹ️ Info — Open Jasa Reff Topnod\n\n"
             "%s\n\n"
             "💰 Rp1.000/reff: 10 reff = Rp10.000, 30 reff = Rp30.000.\n"
-            "🎟️ Stok 5 order/hari, 1 kode referral = 1 order/hari, reset besok.\n"
+            "🎟️ Admin hanya menerima 5 order per hari, 1 kode referral = 1 order/hari, reset besok.\n"
             "⏱️ Estimasi pengerjaan 1-2 jam (estimasi saja, bukan janji pasti).\n"
             "📋 Antrean: satu order dikerjakan sampai selesai, baru lanjut "
             "berikutnya. Kalau ada order lain sedang dikerjakan, kamu masuk "
@@ -1057,7 +1064,7 @@ def info_text():
             "1. 1 kode referral = 1 order per hari, reset besok.\n"
             "2. Maksimal 30 referral per 1 kode referral per hari.\n"
             "3. Pilihan order: 10 reff Rp10.000 atau 30 reff Rp30.000.\n"
-            "4. Stock terbatas 5 order per hari; kalau habis, coba lagi besok.\n"
+            "4. Admin hanya menerima 5 order per hari; kalau habis, coba lagi besok.\n"
             "5. Kode referral harus diawali TRTN.\n"
             "6. Order dikerjakan satu per satu sesuai antrean; pembeli bayar "
             "saat gilirannya tiba.\n"
@@ -1099,7 +1106,7 @@ def admin_text():
     orders = orders_today()
     lines = ["🛠 Panel Admin — TopNod\n",
              "Layanan: %s\n" % ("⏸ JEDA/istirahat" if is_paused() else "✅ Buka"),
-             "Sisa stock hari ini: %d dari 5\n" % slots_remaining(orders)]
+             stock_line(orders) + "\n"]
     unpaid = unpaid_holding_orders(orders)
     if unpaid:
         exps = [int(o.get("karuhun_expired_at") or 0) for o in unpaid if o.get("karuhun_expired_at")]
@@ -1491,7 +1498,7 @@ def admin_cancel_order(order_id, chat_id):
         return
     ok, text = cancel_unpaid_order(order, actor="admin")
     if ok:
-        send_message(chat_id, "❌ Order %s dibatalkan. Sisa stock hari ini: %d dari 5. Pembeli sudah dikabari." % (order_id, slots_remaining()))
+        send_message(chat_id, "❌ Order %s dibatalkan. %s. Pembeli sudah dikabari." % (order_id, stock_line()))
     else:
         send_message(chat_id, text)
 
