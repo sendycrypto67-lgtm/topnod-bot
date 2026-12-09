@@ -873,13 +873,13 @@ reset_data()
 SENT.clear()
 buyer_order_flow(2105, "TRTN-NEW1", 30, username="pembeli1")
 oid = b.load_orders()[0]["order_id"]
-check("order baru notif admin format", any(t == "🎉 Order baru masuk!\n🆔 %s\n🎡 Kode: TRTN-NEW1\n📦 30 reff — Rp30.000\n👤 Pembeli: @pembeli1" % oid for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("order baru notif admin format", any(t == "🎉 Order baru masuk!\n🎡 Kode referral:\nTRTN-NEW1\n🆔 %s\n📦 30 reff — Rp30.000\n👤 Pembeli: @pembeli1" % oid for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
 check("order baru sekali saja", sum(1 for t in buyer_texts(b.ADMIN_CHAT_ID) if "Order baru masuk!" in t) == 1)
 check("order baru tanpa teks lama", not any("🆕 Order baru" in t for (_, t) in SENT))
 CHECK_MODE["mode"] = "paid"
 SENT.clear()
 b.karuhun_poll_once()
-check("bayar notif admin format", any(t == "💰 Pembayaran masuk!\n🆔 %s — Rp30.009\n🎡 Kode: TRTN-NEW1\n▶️ Tekan Mulai kalau sudah mulai kerjakan." % oid for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("bayar notif admin format", any(t == "💰 Pembayaran masuk!\n🎡 Kode referral:\nTRTN-NEW1\n🆔 %s — Rp30.009\n▶️ Tekan Mulai kalau sudah mulai kerjakan." % oid for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
 check("bayar tanpa teks lama", not any("sudah dibayar" in t for (_, t) in SENT))
 
 # Fitur B: /broadcast (admin saja)
@@ -1051,6 +1051,32 @@ b.save_orders([
 if b.business_today() == "2026-12-09":
     check("slot: order pagi tidak dihitung hari ini", b.slots_remaining() == 4, str(b.slots_remaining()))
     check("slot: order siang dihitung hari ini", len(b.orders_today()) == 1, str(b.orders_today()))
+
+# Fitur G: tombol salin kode referral di notif admin (salah salin 9 Des 2026, 10 akun digarap kode lain)
+def _admin_copy_texts(chat_id):
+    out = []
+    for (c, kb) in KB:
+        if c == chat_id and kb:
+            for row in kb.get("inline_keyboard", []):
+                for btn in row:
+                    if isinstance(btn.get("copy_text"), dict):
+                        out.append(btn["copy_text"].get("text"))
+    return out
+check("tombol salin kode isinya kode", b.copy_code_keyboard("TRTN-SALIN1")["inline_keyboard"][0][0]["copy_text"]["text"] == "TRTN-SALIN1", str(b.copy_code_keyboard("TRTN-SALIN1")))
+reset_data()
+SENT.clear()
+KB.clear()
+buyer_order_flow(3301, "TRTN-SALIN1", 10, "UserSalin", "Salin")
+_admin_new = [x for x in buyer_texts(b.ADMIN_CHAT_ID) if "Order baru masuk" in x]
+check("notif order baru: kode paling atas", len(_admin_new) == 1 and "Kode referral:\nTRTN-SALIN1" in _admin_new[0] and _admin_new[0].index("TRTN-SALIN1") < _admin_new[0].index("TN-"), str(_admin_new))
+check("notif order baru: tombol salin kode", "TRTN-SALIN1" in _admin_copy_texts(b.ADMIN_CHAT_ID), str(_admin_copy_texts(b.ADMIN_CHAT_ID)))
+SENT.clear()
+KB.clear()
+CHECK_MODE["mode"] = "paid"
+b.karuhun_poll_once()
+_admin_paid = [x for x in buyer_texts(b.ADMIN_CHAT_ID) if "Pembayaran masuk" in x]
+check("notif bayar: kode paling atas", len(_admin_paid) == 1 and "Kode referral:\nTRTN-SALIN1" in _admin_paid[0] and _admin_paid[0].index("TRTN-SALIN1") < _admin_paid[0].index("TN-"), str(_admin_paid))
+check("notif bayar: tombol salin kode", "TRTN-SALIN1" in _admin_copy_texts(b.ADMIN_CHAT_ID), str(_admin_copy_texts(b.ADMIN_CHAT_ID)))
 
 # grep: pesan reservasi giliran dan fungsi promosi tidak ada lagi
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "topnod_bot.py")).read()
