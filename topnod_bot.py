@@ -634,6 +634,15 @@ def url_keyboard(rows):
         kb.append(line)
     return {"inline_keyboard": kb}
 
+def copy_code_keyboard(code):
+    """Tombol salin satu ketuk untuk kode referral (Bot API 7.0+ copy_text).
+    Di HP Android, blok teks biasa tidak bisa disalin satu ketuk, jadi
+    tombol ini satu-satunya cara cepat dan aman menyalin kode tanpa
+    salah salin seperti kejadian 9 Des 2026 (10 akun digarap pakai
+    kode lain)."""
+    return {"inline_keyboard": [[{"text": "📋 Salin Kode Referral",
+                                  "copy_text": {"text": code or ""}}]]}
+
 # ---------------------------------------------------------------- karuhun
 _PAID_VALUES = ("paid", "berhasil", "success", "successful", "completed", "settled", "1")
 _UNPAID_VALUES = ("pending", "unpaid", "expired", "failed", "cancelled", "cancel", "0")
@@ -1047,9 +1056,10 @@ def karuhun_poll_once():
                              "✅ Pembayaran order %s terdeteksi (Rp%s). Pengerjaan segera dimulai, estimasi 1-2 jam." % (
                                  o["order_id"], "{:,}".format(paid_amt or o.get("price") or 10000).replace(",", ".")))
                 send_message(ADMIN_CHAT_ID,
-                             "💰 Pembayaran masuk!\n🆔 %s — Rp%s\n🎡 Kode: %s\n▶️ Tekan Mulai kalau sudah mulai kerjakan." % (
-                                 o["order_id"], "{:,}".format(paid_amt or o.get("price") or 10000).replace(",", "."),
-                                 o.get("referral_code") or "-"))
+                             "💰 Pembayaran masuk!\n🎡 Kode referral:\n%s\n🆔 %s — Rp%s\n▶️ Tekan Mulai kalau sudah mulai kerjakan." % (
+                                 o.get("referral_code") or "-",
+                                 o["order_id"], "{:,}".format(paid_amt or o.get("price") or 10000).replace(",", ".")),
+                             reply_markup=copy_code_keyboard(o.get("referral_code") or ""))
                 log("karuhun poll %s terbayar" % o["order_id"])
                 continue
             if state == "unknown":
@@ -1383,10 +1393,11 @@ def handle_referral_code(chat_id, user_id, code, username=None, first_name=None)
     # Kabari admin sekali untuk SETIAP order baru, di sini (bukan di
     # akhir fungsi): order yang langsung ke QRIS kembali lebih awal
     # dari fungsi ini dan sebelumnya tidak pernah memicu notif ini.
-    send_message(ADMIN_CHAT_ID, "🎉 Order baru masuk!\n🆔 %s\n🎡 Kode: %s\n📦 %d reff — Rp%s\n👤 Pembeli: %s" % (
-        order.get("order_id"), order.get("referral_code"), quantity,
+    send_message(ADMIN_CHAT_ID, "🎉 Order baru masuk!\n🎡 Kode referral:\n%s\n🆔 %s\n📦 %d reff — Rp%s\n👤 Pembeli: %s" % (
+        order.get("referral_code"), order.get("order_id"), quantity,
         "{:,}".format(int(order.get("price") or quantity * PRICE_PER_REF)).replace(",", "."),
-        user_label(username, first_name)))
+        user_label(username, first_name)),
+        reply_markup=copy_code_keyboard(order.get("referral_code")))
     users.pop(str(chat_id), None)
     save_users(users)
     clear_entry_hold()
