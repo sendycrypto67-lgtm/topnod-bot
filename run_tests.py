@@ -73,7 +73,9 @@ def check(name, cond, detail=""):
 def reset_data():
     for f in ("orders.json", "orders.json.bak", "users.json", "users.json.bak",
               "paused.json", "paused.json.bak",
-              "pause_waiters.json", "pause_waiters.json.bak"):
+              "pause_waiters.json", "pause_waiters.json.bak",
+              "queue_waiters.json", "queue_waiters.json.bak",
+              "entry_hold.json", "entry_hold.json.bak"):
         try:
             os.remove(os.path.join(TMP, f))
         except FileNotFoundError:
@@ -86,6 +88,13 @@ def reset_data():
 
 def buyer_texts(chat_id):
     return [t for (c, t) in SENT if c == chat_id]
+
+def buyer_order_flow(chat_id, code, qty=10):
+    """Simulasi alur lengkap pembeli: tap Order -> pilih qty -> kirim kode."""
+    b.ask_quantity(chat_id)
+    b.handle_callback({"id": "cb-%s" % chat_id, "data": "qty:%d" % qty,
+                       "message": {"chat": {"id": chat_id}, "message_id": 1}})
+    b.handle_referral_code(chat_id, chat_id, code)
 
 # 1-3 gateway_payment_state
 check("gw paid status", b.gateway_payment_state({"status": "paid"})[0] == "paid")
@@ -123,25 +132,34 @@ o2, err2 = b.create_order(222, 222, " trtn-abc123 ")
 check("duplikat kode ditolak", o2 is None and err2 and "sudah dipakai" in err2, str(err2))
 check("slot tidak termakan duplikat", b.slots_remaining() == 4)
 
-# 7 antrean: order1 langsung QRIS, order2 antre tanpa bayar
+# 7 antrean baru: U1 order -> QRIS; U2 tap Order -> penunggu, bukan order
 reset_data()
-b.handle_referral_code(201, 201, "TRTN-REFA")
+buyer_order_flow(201, "TRTN-REFA")
 orders = b.load_orders()
 check("order1 dibuat", len(orders) == 1)
 check("order1 awaiting_karuhun", orders[0].get("status") == "awaiting_karuhun", str(orders[0].get("status")))
 check("order1 token", orders[0].get("karuhun_token") == "tok-123")
 check("order1 nominal 10009", orders[0].get("karuhun_amount") == 10009, str(orders[0].get("karuhun_amount")))
 check("order1 TTL 900", orders[0].get("karuhun_expired_at") - orders[0].get("karuhun_created_at") == 900)
-b.handle_referral_code(202, 202, "TRTN-REFB")
-orders = b.load_orders()
-check("order2 queued", orders[1].get("status") == "queued", str(orders[1].get("status")))
-check("order2 posisi 1", b.queue_position(orders[1]) == 1, str(b.queue_position(orders[1])))
-check("order2 tanpa token", not orders[1].get("karuhun_token"))
-check("order2 teks antrean", any("antrean #1" in t for t in buyer_texts(202)), str(buyer_texts(202)))
 check("order1 teks giliran", any("Giliran kamu tiba" in t for t in buyer_texts(201)), str(buyer_texts(201)))
 check("qr tidak dikirim sbg teks", not any("FAKEQR" in t for (_, t) in SENT))
+SENT.clear()
+b.ask_quantity(202)
+check("U2 jadi penunggu #1", b.queue_waiter_position(202) == 1, str(b.load_queue_waiters()))
+check("U2 dikabari antrean #1", any("antrean #1" in t for t in buyer_texts(202)), str(buyer_texts(202)))
+check("U2 tidak lanjut pilih jumlah", not any("Pilih jumlah" in t for t in buyer_texts(202)), str(buyer_texts(202)))
+check("U2 tidak buat order", len(b.load_orders()) == 1)
+check("slot tidak berkurang U2", b.slots_remaining() == 4)
+SENT.clear()
+b.ask_quantity(202)
+check("U2 tap lagi posisi sama", b.queue_waiter_position(202) == 1 and len(b.load_queue_waiters()) == 1)
+check("U2 tap lagi pengingat posisi", any("antrean #1" in t for t in buyer_texts(202)))
+SENT.clear()
+b.handle_referral_code(202, 202, "TRTN-REFB")
+check("U2 kirim kode langsung diingatkan posisi", any("antrean #1" in t for t in buyer_texts(202)), str(buyer_texts(202)))
+check("U2 kirim kode tidak buat order", len(b.load_orders()) == 1)
 
-# 8 bayar terdeteksi -> working
+# 8 bayar terdeteksi -> working; U2 tetap penunggu
 CHECK_MODE["mode"] = "paid"
 b.karuhun_poll_once()
 orders = b.load_orders()
@@ -149,8 +167,9 @@ check("order1 working setelah bayar", orders[0].get("status") == "working", str(
 check("order1 txid tersimpan", orders[0].get("karuhun_transaction_id") == "tx-1")
 check("buyer dikabari bayar", any("Pembayaran order" in t and "terdeteksi" in t for t in buyer_texts(201)))
 check("admin dikabari bayar", any("sudah dibayar" in t for t in buyer_texts(b.ADMIN_CHAT_ID)))
+check("U2 tetap penunggu", b.queue_waiter_position(202) == 1)
 
-# 9 admin: mulai -> prog 5 -> done, lalu order2 maju ke QRIS
+# 9 admin: mulai -> prog 5 -> done, lalu U2 dipromosikan ke entry dan order
 b.admin_action("mulai", orders[0]["order_id"], b.ADMIN_CHAT_ID)
 o = b.find_order(b.load_orders(), orders[0]["order_id"])
 check("mulai set started", o.get("started") is True)
@@ -159,19 +178,32 @@ b.admin_action("prog", orders[0]["order_id"], b.ADMIN_CHAT_ID, step_arg=5)
 o = b.find_order(b.load_orders(), orders[0]["order_id"])
 check("prog5 = 5", o.get("progress") == 5)
 check("buyer dikabari 5/10", any("5/10" in t for t in buyer_texts(201)))
+SENT.clear()
 b.admin_action("done", orders[0]["order_id"], b.ADMIN_CHAT_ID)
 orders = b.load_orders()
 o1 = b.find_order(orders, "TN-" + b.wib_today().replace("-", "") + "-001")
-o2 = orders[1]
 check("done status", o1.get("status") == "done" and o1.get("progress") == 10, str(o1))
 check("buyer dikabari 10/10", any("10/10" in t for t in buyer_texts(201)))
-check("order2 maju ke QRIS", o2.get("status") == "awaiting_karuhun", str(o2.get("status")))
-check("order2 dikabari giliran", any("Giliran kamu tiba" in t for t in buyer_texts(202)))
-
-# 10 kedaluwarsa: order2 tidak bayar -> expired, order3 maju
-b.handle_referral_code(203, 203, "TRTN-REFC")
+check("U2 dipromosikan ke entry", b.load_entry_hold() is not None and b.load_entry_hold().get("chat_id") == 202, str(b.load_entry_hold()))
+check("U2 dikabari giliran tiba", any("Giliran kamu tiba" in t for t in buyer_texts(202)), str(buyer_texts(202)))
+check("U2 keluar dari daftar penunggu", b.load_queue_waiters() == [])
+check("admin dikabari promosi", any("Sisa penunggu: 0" in t for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+SENT.clear()
+b.ask_quantity(202)
+check("U2 promosi tap Order tampil pilih jumlah", any("Pilih jumlah" in t for t in buyer_texts(202)), str(buyer_texts(202)))
+b.handle_callback({"id": "cb-202", "data": "qty:10", "message": {"chat": {"id": 202}, "message_id": 1}})
+b.handle_referral_code(202, 202, "TRTN-REFB")
 orders = b.load_orders()
-o2 = b.find_order(orders, orders[1]["order_id"])
+o2 = orders[1]
+check("order2 dibuat setelah giliran", len(orders) == 2 and o2.get("referral_code") == "TRTN-REFB", str(orders))
+check("order2 awaiting_karuhun", o2.get("status") == "awaiting_karuhun", str(o2.get("status")))
+check("order2 dikabari giliran", any("Giliran kamu tiba" in t for t in buyer_texts(202)))
+check("entry lepas setelah order", b.load_entry_hold() is None)
+
+# 10 kedaluwarsa: order2 tidak bayar -> expired, U3 dipromosikan
+b.ask_quantity(203)
+check("U3 penunggu #1", b.queue_waiter_position(203) == 1)
+o2 = b.find_order(b.load_orders(), o2["order_id"])
 o2["karuhun_expired_at"] = int(time.time()) - 400  # lewat TTL+grace
 b.save_one_order(o2)
 CHECK_MODE["mode"] = "unpaid"
@@ -179,11 +211,17 @@ SENT.clear()
 b.karuhun_poll_once()
 orders = b.load_orders()
 o2 = b.find_order(orders, o2["order_id"])
-o3 = orders[2]
 check("order2 expired", o2.get("status") == "expired_karuhun", str(o2.get("status")))
 check("buyer dikabari expired", any("kedaluwarsa" in t for t in buyer_texts(202)))
-check("order3 maju ke QRIS", o3.get("status") == "awaiting_karuhun", str(o3.get("status")))
-check("slot bebas setelah expired", b.slots_remaining() == 3)
+check("U3 dipromosikan ke entry", b.load_entry_hold() is not None and b.load_entry_hold().get("chat_id") == 203)
+check("U3 dikabari giliran tiba", any("Giliran kamu tiba" in t for t in buyer_texts(203)))
+check("slot bebas setelah expired", b.slots_remaining() == 4)
+b.ask_quantity(203)
+b.handle_callback({"id": "cb-203", "data": "qty:10", "message": {"chat": {"id": 203}, "message_id": 1}})
+b.handle_referral_code(203, 203, "TRTN-REFC")
+orders = b.load_orders()
+o3 = orders[2]
+check("order3 dibuat setelah giliran", o3.get("referral_code") == "TRTN-REFC" and o3.get("status") == "awaiting_karuhun", str(o3))
 
 # 11 unknown tidak kedaluwarsa
 o3["karuhun_expired_at"] = int(time.time()) - 400
@@ -238,8 +276,6 @@ check("qr image tanpa segno aman", b.karuhun_qr_image_local("", "T1") is None)
 reset_data()
 o10, err = b.create_order(401, 401, "TRTN-Q10", 10)
 check("order 10 harga 10000", err is None and o10.get("price") == 10000 and o10.get("quantity") == 10, str(err))
-o30, err = b.create_order(402, 402, "TRTN-Q30", 30)
-check("order 30 harga 30000", err is None and o30.get("price") == 30000 and o30.get("quantity") == 30, str(err))
 o_bad, err_bad = b.create_order(403, 403, "TRTN-Q20", 20)
 check("jumlah 20 ditolak", o_bad is None and err_bad and "10 atau 30" in err_bad, str(err_bad))
 # QRIS order pertama (10) nominal 10000, lalu order 30 nominal 30000
@@ -249,6 +285,8 @@ check("QRIS provider shopee", CREATE_BODIES and CREATE_BODIES[-1].get("provider"
 orders = b.load_orders()
 o10["status"] = "done"
 b.save_one_order(o10)
+o30, err = b.create_order(402, 402, "TRTN-Q30", 30)
+check("order 30 harga 30000", err is None and o30.get("price") == 30000 and o30.get("quantity") == 30, str(err))
 b.advance_queue()
 check("QRIS 30 nominal 30000", CREATE_BODIES and CREATE_BODIES[-1].get("amount") == 30000, str(CREATE_BODIES))
 
@@ -294,6 +332,7 @@ check("admin tombol 10/10 tidak ada utk 30", not any("10/10" in t for t in texts
 
 # 19 alur pilih jumlah lewat callback qty:30
 reset_data()
+b.ask_quantity(701)
 b.handle_callback({"id": "cb1", "data": "qty:30",
                    "message": {"chat": {"id": 701}, "message_id": 1}})
 check("qty:30 minta kode 30 reff", any("30 reff" in t for t in buyer_texts(701)), str(buyer_texts(701)))
@@ -368,7 +407,11 @@ check("TRT saja ditolak", o is None and err and "TRTN" in err, str(err))
 o, err = b.create_order(905, 905, "XTRTN1_ABC", 10)
 check("TRTN di tengah ditolak", o is None and err and "TRTN" in err, str(err))
 check("slot tidak termakan kode ditolak", b.slots_remaining() == 3)
-check("layar kirim kode ada contoh", "TRTN1_EPYLE63BT" in (lambda: (SENT.clear(), b.ask_referral(906, 10), "".join(t for (_, t) in SENT)))()[2])
+SENT.clear()
+b.ask_quantity(906)
+b.handle_callback({"id": "cb906", "data": "qty:10",
+                   "message": {"chat": {"id": 906}, "message_id": 1}})
+check("layar kirim kode ada contoh", "TRTN1_EPYLE63BT" in "".join(t for (_, t) in SENT))
 SENT.clear()
 b.handle_referral_code(907, 907, "SALAHKODE")
 check("aljur kode salah ditolak sopan", any("TRTN" in t and "Cek lagi" in t for t in buyer_texts(907)), str(buyer_texts(907)))
@@ -418,7 +461,7 @@ check("race kode: satu ditolak ganda", sum(1 for ok, e in _results if not ok and
 # advance_queue idempoten: dua panggilan berurutan hanya terbitkan satu QRIS
 reset_data()
 CREATE_BODIES.clear()
-b.handle_referral_code(1050, 1050, "TRTN-ADV1")
+buyer_order_flow(1050, "TRTN-ADV1")
 check("advance sekali terbit 1 QRIS", len(CREATE_BODIES) == 1, str(len(CREATE_BODIES)))
 b.advance_queue()
 check("advance kedua tidak terbit lagi", len(CREATE_BODIES) == 1, str(len(CREATE_BODIES)))
@@ -437,6 +480,8 @@ check("info estimasi bukan janji", "bukan janji pasti" in _info)
 check("info progres per 5", "per 5 referral" in _info)
 check("info jeda aman", "dijeda sementara" in _info and "tetap aman" in _info)
 check("info tanpa data pribadi", "tidak diminta data pribadi lain" in _info)
+check("info kunci 10 menit", "10 menit" in _info and "kunci" in _info.lower())
+check("info batal /batal", "/batal" in _info and "/cancel" in _info)
 check("info tanpa Sendy", "sendy" not in _info.lower() and "sennn" not in _info.lower())
 check("info tanpa TopWin", "topwin" not in _info.lower())
 check("info tanpa refund", "refund" not in _info.lower())
@@ -488,6 +533,207 @@ _stp = b.start_text()
 check("start saat jeda: janji kabar buka lagi", "JEDA" in _stp and "dikabari begitu layanan buka lagi" in _stp, _stp)
 check("start saat jeda: slot tetap tampil", "5 order per hari" in _stp and "Sisa slot hari ini:" in _stp, _stp)
 b.set_paused(False)
+
+# 26 kunci entry 10 menit
+reset_data()
+SENT.clear()
+b.ask_quantity(1301)
+ent = b.load_entry_hold()
+check("entry dipegang saat tap Order", ent is not None and ent.get("chat_id") == 1301, str(ent))
+check("entry window 600 detik", ent is not None and ent.get("expires_at") - ent.get("created_at") == 600, str(ent))
+check("entry tersimpan di file", os.path.exists(os.path.join(TMP, "entry_hold.json")))
+check("entry bisa dibaca ulang dari file", b.load_entry_hold() == ent)
+exp0 = ent.get("expires_at")
+SENT.clear()
+b.ask_quantity(1301)
+check("tap Order lagi hanya pengingat", any("masih pegang kunci" in t and "menit" in t for t in buyer_texts(1301)), str(buyer_texts(1301)))
+check("tap Order lagi tidak reset timer", b.load_entry_hold().get("expires_at") == exp0)
+check("tap Order lagi tanpa prompt kedua", not any("Pilih jumlah" in t for t in buyer_texts(1301)))
+b.handle_callback({"id": "cb1301", "data": "qty:10", "message": {"chat": {"id": 1301}, "message_id": 1}})
+b.handle_referral_code(1301, 1301, "TRTN-ENTRY1")
+orders = b.load_orders()
+check("kode dalam window jadi order", len(orders) == 1 and orders[0].get("status") == "awaiting_karuhun", str(orders))
+check("entry lepas setelah order", b.load_entry_hold() is None)
+
+# 27 penunggu antrean + /batal asli membebaskan slot/kode
+reset_data()
+buyer_order_flow(1401, "TRTN-Q1")  # U1 aktif
+b.ask_quantity(1402)
+check("U2 penunggu", b.queue_waiter_position(1402) == 1)
+SENT.clear()
+b.handle_message({"chat": {"id": 1401}, "from": {"id": 1401}, "text": "/batal"})
+o1 = b.find_order(b.load_orders(), "TN-" + b.wib_today().replace("-", "") + "-001")
+check("U1 /batal benar-benar cancelled", o1.get("status") == "cancelled", str(o1.get("status")))
+check("slot lepas setelah batal", b.slots_remaining() == 5)
+check("U1 dikabari batal", any("dibatalkan" in t for t in buyer_texts(1401)), str(buyer_texts(1401)))
+check("U2 dipromosikan ke entry", b.load_entry_hold() is not None and b.load_entry_hold().get("chat_id") == 1402)
+check("U2 dikabari giliran tiba", any("Giliran kamu tiba" in t for t in buyer_texts(1402)), str(buyer_texts(1402)))
+check("admin dikabari promosi", any("Sisa penunggu: 0" in t for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+SENT.clear()
+b.ask_quantity(1402)
+b.handle_callback({"id": "cb1402", "data": "qty:10", "message": {"chat": {"id": 1402}, "message_id": 1}})
+b.handle_referral_code(1402, 1402, "TRTN-Q1")
+orders = b.load_orders()
+check("kode bebas dipakai lagi hari itu", len(orders) == 2 and orders[1].get("referral_code") == "TRTN-Q1" and orders[1].get("status") == "awaiting_karuhun", str(orders))
+
+# 28 /cancel sama dengan /batal; /batal working ditolak; /batal sudah-bayar tidak batal
+reset_data()
+buyer_order_flow(1501, "TRTN-C1")
+SENT.clear()
+b.handle_message({"chat": {"id": 1501}, "from": {"id": 1501}, "text": "/cancel"})
+o1 = b.load_orders()[0]
+check("/cancel batalkan order belum bayar", o1.get("status") == "cancelled", str(o1.get("status")))
+check("/cancel slot kembali", b.slots_remaining() == 5)
+reset_data()
+buyer_order_flow(1502, "TRTN-C2")
+CHECK_MODE["mode"] = "paid"
+b.karuhun_poll_once()
+o = b.load_orders()[0]
+check("setup working", o.get("status") == "working")
+SENT.clear()
+b.handle_message({"chat": {"id": 1502}, "from": {"id": 1502}, "text": "/batal"})
+o = b.load_orders()[0]
+check("/batal working ditolak", o.get("status") == "working" and any("tidak bisa dibatalkan" in t for t in buyer_texts(1502)), str(buyer_texts(1502)))
+reset_data()
+buyer_order_flow(1503, "TRTN-C3")
+CHECK_MODE["mode"] = "paid"
+SENT.clear()
+b.handle_message({"chat": {"id": 1503}, "from": {"id": 1503}, "text": "/batal"})
+o = b.load_orders()[0]
+check("/batal sudah-bayar tidak batal", o.get("status") == "awaiting_karuhun" and any("sudah masuk" in t for t in buyer_texts(1503)), str(buyer_texts(1503)))
+CHECK_MODE["mode"] = "unpaid"
+SENT.clear()
+b.handle_message({"chat": {"id": 1599}, "from": {"id": 1599}, "text": "/batal"})
+check("/batal tanpa order pesan jelas", any("Tidak ada order aktif" in t for t in buyer_texts(1599)), str(buyer_texts(1599)))
+
+# 29 entry kedaluwarsa: lepas + penunggu pertama dipromosikan; kode setelah window ditolak
+reset_data()
+buyer_order_flow(1601, "TRTN-E1")  # U1 aktif
+b.ask_quantity(1602)  # U2 penunggu
+b.ask_quantity(1603)  # U3 penunggu #2
+CHECK_MODE["mode"] = "paid"
+b.karuhun_poll_once()
+o1 = b.load_orders()[0]
+b.admin_action("mulai", o1["order_id"], b.ADMIN_CHAT_ID)
+b.admin_action("done", o1["order_id"], b.ADMIN_CHAT_ID)
+check("U2 pegang entry setelah U1 done", b.load_entry_hold() is not None and b.load_entry_hold().get("chat_id") == 1602)
+ent = b.load_entry_hold()
+ent["expires_at"] = int(time.time()) - 5
+b.save_entry_hold(ent)
+SENT.clear()
+b.sweep_entry_hold()
+check("entry U2 kedaluwarsa (bukan lagi milik U2)", b.load_entry_hold() is None or b.load_entry_hold().get("chat_id") != 1602, str(b.load_entry_hold()))
+check("pemegang dikabari waktu habis", any("sudah habis" in t for t in buyer_texts(1602)), str(buyer_texts(1602)))
+check("U3 dipromosikan setelah expiry", b.load_entry_hold() is not None and b.load_entry_hold().get("chat_id") == 1603)
+check("U3 dikabari giliran tiba", any("Giliran kamu tiba" in t for t in buyer_texts(1603)))
+SENT.clear()
+b.handle_referral_code(1602, 1602, "TRTN-E2")
+check("kode setelah window ditolak jelas", any("belum mulai order" in t for t in buyer_texts(1602)), str(buyer_texts(1602)))
+check("kode kedaluwarsa tidak buat order", len(b.load_orders()) == 1)
+# entry kedaluwarsa saat sudah pilih qty
+reset_data()
+b.ask_quantity(1611)
+b.handle_callback({"id": "cb1611", "data": "qty:10", "message": {"chat": {"id": 1611}, "message_id": 1}})
+ent = b.load_entry_hold()
+ent["expires_at"] = int(time.time()) - 5
+b.save_entry_hold(ent)
+SENT.clear()
+b.handle_referral_code(1611, 1611, "TRTN-E3")
+check("kode saat entry habis ditolak", any("sudah habis" in t for t in buyer_texts(1611)), str(buyer_texts(1611)))
+check("entry habis tidak buat order", len(b.load_orders()) == 0)
+
+# 30 kode tanpa alur -> panduan, bukan /start; huruf kecil diterima dalam alur
+reset_data()
+SENT.clear()
+b.handle_message({"chat": {"id": 1701}, "from": {"id": 1701}, "text": "TRTN1_XYZABC"})
+check("kode tanpa alur panduan", any("belum mulai order" in t for t in buyer_texts(1701)) and not any("Tekan /start" in t for t in buyer_texts(1701)), str(buyer_texts(1701)))
+SENT.clear()
+b.handle_message({"chat": {"id": 1702}, "from": {"id": 1702}, "text": "halo"})
+check("teks biasa tetap /start", any("Tekan /start" in t for t in buyer_texts(1702)))
+reset_data()
+b.ask_quantity(1703)
+b.handle_callback({"id": "cb1703", "data": "qty:10", "message": {"chat": {"id": 1703}, "message_id": 1}})
+b.handle_referral_code(1703, 1703, "trtn1_kecil123")
+orders = b.load_orders()
+check("kode huruf kecil diterima", len(orders) == 1 and orders[0].get("referral_code") == "trtn1_kecil123", str(orders))
+reset_data()
+b.ask_quantity(1704)
+b.handle_callback({"id": "cb1704", "data": "qty:10", "message": {"chat": {"id": 1704}, "message_id": 1}})
+SENT.clear()
+b.handle_referral_code(1704, 1704, "SALAHKODE")
+check("kode salah ditolak sopan", any("TRTN" in t for t in buyer_texts(1704)))
+check("entry tetap setelah kode ditolak", b.load_entry_hold() is not None and b.load_entry_hold().get("chat_id") == 1704)
+check("state tetap setelah kode ditolak", (b.load_users().get("1704") or {}).get("awaiting_code") is True)
+b.handle_referral_code(1704, 1704, "TRTN-BENAR1")
+check("kode benar setelahnya berhasil", len(b.load_orders()) == 1 and b.load_orders()[0].get("status") == "awaiting_karuhun")
+
+# 31 panel admin: hanya order sudah bayar; baris ringkas + batal untuk belum bayar
+reset_data()
+buyer_order_flow(1801, "TRTN-ADM1")  # belum bayar, awaiting_karuhun
+txt = b.admin_text()
+check("panel tidak tampilkan order belum bayar", "TRTN-ADM1" not in txt, txt)
+check("panel ada baris ringkas menunggu bayar", "menunggu bayar" in txt, txt)
+kb = b.admin_keyboard()
+texts = [btn.get("text", "") for row in kb["inline_keyboard"] for btn in row]
+check("panel ada tombol Batalkan order", any("Batalkan order" in t for t in texts), str(texts))
+check("panel belum bayar tanpa tombol Mulai", not any(t.startswith("▶️ Mulai") for t in texts), str(texts))
+check("slot panel tetap hitung belum bayar", "Sisa slot hari ini: 4 dari 5" in txt, txt)
+CHECK_MODE["mode"] = "paid"
+b.karuhun_poll_once()
+txt = b.admin_text()
+check("panel tampilkan order sudah bayar", "TRTN-ADM1" in txt, txt)
+kb = b.admin_keyboard()
+texts = [btn.get("text", "") for row in kb["inline_keyboard"] for btn in row]
+check("panel ada Mulai/Progres/Selesai/Refund", any("Mulai" in t for t in texts) and any("Refund" in t for t in texts), str(texts))
+check("baris ringkas hilang setelah bayar", "menunggu bayar" not in b.admin_text())
+reset_data()
+buyer_order_flow(1802, "TRTN-ADM2")
+b.ask_quantity(1803)  # penunggu
+SENT.clear()
+b.handle_callback({"id": "cb-adm", "data": "cancel_unpaid",
+                   "message": {"chat": {"id": b.ADMIN_CHAT_ID}, "message_id": 9}})
+o = b.load_orders()[0]
+check("admin batalkan belum bayar", o.get("status") == "cancelled", str(o.get("status")))
+check("slot kembali setelah admin batal", b.slots_remaining() == 5)
+check("pembeli dikabari admin batal", any("dibatalkan admin" in t for t in buyer_texts(1802)), str(buyer_texts(1802)))
+check("admin dikabari slot kembali", any("Sisa slot hari ini: 5 dari 5" in t for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("penunggu dipromosikan setelah admin batal", b.load_entry_hold() is not None and b.load_entry_hold().get("chat_id") == 1803)
+reset_data()
+buyer_order_flow(1804, "TRTN-ADM3")
+CHECK_MODE["mode"] = "paid"
+b.karuhun_poll_once()
+o = b.load_orders()[0]
+SENT.clear()
+b.admin_cancel_order(o["order_id"], b.ADMIN_CHAT_ID)
+o = b.load_orders()[0]
+check("admin batal working ditolak", o.get("status") == "working" and any("Refund" in t for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+reset_data()
+buyer_order_flow(1805, "TRTN-ADM4")
+o = b.load_orders()[0]
+o["karuhun_expired_at"] = int(time.time()) - 400
+b.save_one_order(o)
+CHECK_MODE["mode"] = "unpaid"
+b.karuhun_poll_once()
+o = b.load_orders()[0]
+check("expired otomatis batal", o.get("status") == "expired_karuhun", str(o.get("status")))
+check("slot kembali setelah expired", b.slots_remaining() == 5)
+o2, err2 = b.create_order(1806, 1806, "TRTN-ADM4", 10)
+check("kode bebas setelah expired", err2 is None and o2 is not None, str(err2))
+
+# 32 promosi langsung entry 10 menit, tanpa dobel hold
+reset_data()
+buyer_order_flow(1901, "TRTN-SW1")
+b.ask_quantity(1902)
+b.ask_quantity(1903)
+CHECK_MODE["mode"] = "paid"
+b.karuhun_poll_once()
+o1 = b.load_orders()[0]
+b.admin_action("mulai", o1["order_id"], b.ADMIN_CHAT_ID)
+b.admin_action("done", o1["order_id"], b.ADMIN_CHAT_ID)
+ent = b.load_entry_hold()
+check("promosi langsung entry 10 menit", ent is not None and ent.get("chat_id") == 1902 and ent.get("expires_at") - int(time.time()) > 500, str(ent))
+check("promosi bukan penunggu lagi", b.queue_waiter_position(1902) == -1 and b.load_queue_waiters()[0]["chat_id"] == 1903)
+check("tidak ada file hold penunggu terpisah", not os.path.exists(os.path.join(TMP, "queue_hold.json")))
 
 print("\n%d PASS, %d FAIL (tmp %s)" % (PASS, FAIL, TMP))
 if FAILURES:
