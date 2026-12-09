@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import topnod_bot as b  # noqa: E402
 
 SENT = []          # (chat_id, text)
+KB = []            # (chat_id, reply_markup) untuk sendMessage
 PHOTOS = []        # (chat_id, path)
 CREATE_BODIES = []  # body POST /v1/transaction
 CHECK_MODE = {"mode": "unpaid"}  # paid | unpaid | unknown | error
@@ -22,6 +23,7 @@ CREATE_MODE = {"mode": "ok"}     # ok | fail
 def fake_tg_call(method, params=None, timeout=30):
     if method == "sendMessage":
         SENT.append((params.get("chat_id"), params.get("text", "")))
+        KB.append((params.get("chat_id"), params.get("reply_markup")))
         return {"ok": True, "result": {"message_id": 1}}
     if method in ("answerCallbackQuery", "editMessageText", "setMyCommands", "setChatMenuButton"):
         return {"ok": True, "result": True}
@@ -72,6 +74,7 @@ def check(name, cond, detail=""):
 
 def reset_data():
     for f in ("orders.json", "orders.json.bak", "users.json", "users.json.bak",
+              "feedbacks.json", "feedbacks.json.bak",
               "paused.json", "paused.json.bak",
               "pause_waiters.json", "pause_waiters.json.bak",
               "queue_waiters.json", "queue_waiters.json.bak",
@@ -81,6 +84,7 @@ def reset_data():
         except FileNotFoundError:
             pass
     SENT.clear()
+    KB.clear()
     PHOTOS.clear()
     CREATE_BODIES.clear()
     CHECK_MODE["mode"] = "unpaid"
@@ -88,6 +92,15 @@ def reset_data():
 
 def buyer_texts(chat_id):
     return [t for (c, t) in SENT if c == chat_id]
+
+def kb_callbacks(chat_id):
+    out = []
+    for (c, kb) in KB:
+        if c == chat_id and kb:
+            for row in kb.get("inline_keyboard", []):
+                for btn in row:
+                    out.append(btn.get("callback_data"))
+    return out
 
 def buyer_order_flow(chat_id, code, qty=10):
     """Simulasi alur lengkap pembeli: tap Order -> pilih qty -> kirim kode."""
@@ -774,6 +787,59 @@ b.handle_message({"chat": {"id": 1902}, "from": {"id": 1902}, "text": "/batal"})
 check("balapan: U2 batal, U3 dikabari kunci terbuka", any("Kunci sudah terbuka" in t for t in buyer_texts(1903)), str(buyer_texts(1903)))
 check("balapan: tidak ada entry otomatis setelah batal", b.load_entry_hold() is None, str(b.load_entry_hold()))
 check("balapan: daftar penunggu kosong setelah kabar", b.load_queue_waiters() == [])
+# feedback pembeli: tombol di pesan selesai -> isi teks -> diteruskan ke admin
+reset_data()
+buyer_order_flow(777, "TRTN-FB1", 10)
+CHECK_MODE["mode"] = "paid"
+b.karuhun_poll_once()
+fb_oid = b.load_orders()[0]["order_id"]
+check("fb setup working", b.load_orders()[0].get("status") == "working", str(b.load_orders()[0].get("status")))
+SENT.clear()
+KB.clear()
+b.admin_action("mulai", fb_oid, b.ADMIN_CHAT_ID)
+b.admin_action("done", fb_oid, b.ADMIN_CHAT_ID)
+check("fb pesan selesai ke pembeli", any("Selesai!" in t for t in buyer_texts(777)), str(buyer_texts(777)))
+check("fb tombol di pesan selesai", ("feedback:%s" % fb_oid) in kb_callbacks(777), str(kb_callbacks(777)))
+# bukan pemilik order tidak bisa masuk mode feedback
+SENT.clear()
+b.handle_callback({"id": "cb-888", "data": "feedback:%s" % fb_oid, "message": {"chat": {"id": 888}, "message_id": 1}})
+check("fb bukan pemilik ditolak sopan", any("hanya bisa dikirim untuk order kamu" in t for t in buyer_texts(888)), str(buyer_texts(888)))
+check("fb bukan pemilik tanpa state", not (b.load_users().get("888") or {}).get("awaiting_feedback"))
+# pemilik ketuk tombol -> prompt + state
+SENT.clear()
+b.handle_callback({"id": "cb-777", "data": "feedback:%s" % fb_oid, "message": {"chat": {"id": 777}, "message_id": 1}})
+check("fb prompt minta ketik", any("Ceritakan pengalaman" in t for t in buyer_texts(777)), str(buyer_texts(777)))
+check("fb state awaiting_feedback", (b.load_users().get("777") or {}).get("awaiting_feedback") == fb_oid)
+# teks kosong ditolak, state tetap
+SENT.clear()
+b.handle_message({"chat": {"id": 777}, "from": {"id": 777}, "text": "   "})
+check("fb kosong diminta ulang", any("masih kosong" in t for t in buyer_texts(777)), str(buyer_texts(777)))
+check("fb kosong state tetap", (b.load_users().get("777") or {}).get("awaiting_feedback") == fb_oid)
+check("fb kosong belum tersimpan", b.load_feedbacks() == [])
+# teks >500 karakter ditolak, state tetap
+SENT.clear()
+b.handle_message({"chat": {"id": 777}, "from": {"id": 777}, "text": "x" * 501})
+check("fb >500 diminta singkat", any("terlalu panjang" in t and "500" in t for t in buyer_texts(777)), str(buyer_texts(777)))
+check("fb >500 state tetap", (b.load_users().get("777") or {}).get("awaiting_feedback") == fb_oid)
+check("fb >500 belum tersimpan", b.load_feedbacks() == [])
+# teks valid -> tersimpan, diteruskan ke admin, ucapan terima kasih, state hapus
+SENT.clear()
+b.handle_message({"chat": {"id": 777}, "from": {"id": 777}, "text": "Pelayanannya cepat, mantap!"})
+fbs = b.load_feedbacks()
+check("fb tersimpan 1", len(fbs) == 1 and fbs[0].get("order_id") == fb_oid and fbs[0].get("buyer_chat_id") == 777 and fbs[0].get("text") == "Pelayanannya cepat, mantap!", str(fbs))
+check("fb diteruskan ke admin", any("Feedback baru" in t and fb_oid in t and "Pelayanannya cepat" in t for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("fb ucapan terima kasih", any("Terima kasih atas feedbacknya" in t for t in buyer_texts(777)), str(buyer_texts(777)))
+check("fb state hapus setelah kirim", not (b.load_users().get("777") or {}).get("awaiting_feedback"))
+# feedback kedua untuk order sama ditolak sopan
+SENT.clear()
+b.handle_callback({"id": "cb-777b", "data": "feedback:%s" % fb_oid, "message": {"chat": {"id": 777}, "message_id": 1}})
+check("fb kedua ditolak sopan", any("sudah diterima" in t for t in buyer_texts(777)), str(buyer_texts(777)))
+check("fb kedua tidak dobel", len(b.load_feedbacks()) == 1)
+# teks bebas tanpa state tetap ke fallback default
+SENT.clear()
+b.handle_message({"chat": {"id": 999}, "from": {"id": 999}, "text": "halo"})
+check("fb tanpa state fallback default", any("Tekan /start untuk menu utama" in t for t in buyer_texts(999)), str(buyer_texts(999)))
+
 # grep: pesan reservasi giliran dan fungsi promosi tidak ada lagi
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "topnod_bot.py")).read()
 check("tidak ada teks Giliran kamu tiba", "Giliran kamu tiba" not in _src)
