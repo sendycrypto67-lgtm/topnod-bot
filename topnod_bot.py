@@ -803,11 +803,31 @@ def stock_line(orders=None):
     return "Sisa stock: %d %s" % (rem, "✅" if rem > 0 else "❌")
 
 def next_order_id(orders=None):
+    """ID order unik: nomor urut MAKSIMUM dari SEMUA order dengan prefix
+    tanggal hari kerja yang sama, +1, dan dipastikan belum dipakai.
+    JANGAN hitung hanya orders_today(): order yang dibuat sebelum jam
+    12:00 siang masuk hari kerja kemarin dan tidak terhitung di hari
+    ini, sehingga ID bisa DOBEL (kejadian 9 Des 2026 19:55 WIB: order
+    baru dapat TN-20261209-003 yang sama dengan order Han yang sudah
+    done, Karuhun tolak 409 Idempotency-Key sudah dipakai, dan
+    save_one_order menimpa order Han sampai hilang dari orders.json)."""
     today = business_today()
+    prefix = "TN-%s-" % today.replace("-", "")
+    orders = load_orders() if orders is None else orders
     n = 1
-    for o in orders_today(orders):
+    for o in (orders or []):
+        oid = (o or {}).get("order_id") or ""
+        if oid.startswith(prefix):
+            try:
+                num = int(oid.rsplit("-", 1)[1])
+            except Exception:
+                continue
+            if num >= n:
+                n = num + 1
+    existing = {(o or {}).get("order_id") for o in (orders or [])}
+    while ("%s%03d" % (prefix, n)) in existing:
         n += 1
-    return "TN-%s-%03d" % (today.replace("-", ""), n)
+    return "%s%03d" % (prefix, n)
 
 def queue_position(order, orders=None):
     """Posisi antrean: 0 = sedang dikerjakan / giliran bayar, 1 = antrean #1, dst."""
