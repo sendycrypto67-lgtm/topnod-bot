@@ -1078,6 +1078,17 @@ _admin_paid = [x for x in buyer_texts(b.ADMIN_CHAT_ID) if "Pembayaran masuk" in 
 check("notif bayar: kode paling atas", len(_admin_paid) == 1 and "Kode referral:\nTRTN-SALIN1" in _admin_paid[0] and _admin_paid[0].index("TRTN-SALIN1") < _admin_paid[0].index("TN-"), str(_admin_paid))
 check("notif bayar: tombol salin kode", "TRTN-SALIN1" in _admin_copy_texts(b.ADMIN_CHAT_ID), str(_admin_copy_texts(b.ADMIN_CHAT_ID)))
 
+# Fitur H: ID order tidak boleh dobel (bug 9 Des 2026 19:55 WIB, TN-003 dobel, Karuhun 409, order Han tertimpa hilang)
+if b.business_today() == "2026-12-09":
+    _o = [
+        {"order_id": "TN-20261209-001", "status": "cancelled", "created_at": 1796774198},
+        {"order_id": "TN-20261209-002", "status": "done", "created_at": 1796798707},
+        {"order_id": "TN-20261209-003", "status": "done", "created_at": 1796811065},
+    ]
+    check("ID order setelah 001-003 jadi 004, bukan 003 lagi", b.next_order_id(_o) == "TN-20261209-004", b.next_order_id(_o))
+    check("ID order loncat tetap 004", b.next_order_id([_o[0], _o[2]]) == "TN-20261209-004", b.next_order_id([_o[0], _o[2]]))
+    check("ID order dobel di daftar tetap unik", b.next_order_id(_o + [_o[2]]) == "TN-20261209-004", b.next_order_id(_o + [_o[2]]))
+
 # grep: pesan reservasi giliran dan fungsi promosi tidak ada lagi
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "topnod_bot.py")).read()
 check("tidak ada teks Giliran kamu tiba", "Giliran kamu tiba" not in _src)
