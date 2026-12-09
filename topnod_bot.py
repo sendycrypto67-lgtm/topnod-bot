@@ -667,7 +667,7 @@ def create_order(chat_id, user_id, referral_code, quantity=10, orders=None):
             if int(act.get("buyer_chat_id") or 0) == int(chat_id):
                 return None, "Kamu sudah punya order yang sedang diproses (%s). Tunggu sampai selesai ya." % act.get("order_id")
             return None, ("⏳ Ada order lain yang sedang dikerjakan/dibayar. "
-                          "Tekan 🛒 Order untuk masuk antrean — bot kabari begitu giliranmu tiba.")
+                          "Tekan 🛒 Order untuk masuk antrean — bot kabari begitu kunci terbuka, siapa cepat dia dapat.")
         orders = load_orders() if orders is None else orders
         if slots_remaining(orders) <= 0:
             return None, "Slot hari ini sudah habis (5 order/hari). Coba lagi besok, ya."
@@ -696,7 +696,7 @@ def active_order(orders=None):
     return act[0]
 
 def issue_qris(order):
-    """Buat QRIS Karuhun untuk order yang gilirannya tiba. Balik True kalau QRIS terkirim."""
+    """Buat QRIS Karuhun untuk order yang sudah di depan antrean. Balik True kalau QRIS terkirim."""
     if is_paused():
         return False
     now0 = int(time.time())
@@ -728,7 +728,7 @@ def issue_qris(order):
     order["status"] = "awaiting_karuhun"
     save_one_order(order)
     qty = int(order.get("quantity") or 10)
-    caption = ("💳 Giliran kamu tiba, silakan bayar\n\n"
+    caption = ("💳 Silakan bayar\n\n"
                "Order: %s\n"
                "Kode referral: %s\n"
                "Jumlah: %d reff\n"
@@ -769,54 +769,45 @@ def advance_queue():
             return nxt
         return None
 
-def maybe_promote_waiter():
-    """Kalau giliran kosong (tidak ada order aktif/antrean order,
-    tidak ada pemegang entry), beri penunggu antrean pertama entry
-    10 menit dan kabari dia + admin. Penunggu DIKONSUMSI jadi entry,
-    bukan hold terpisah — tidak boleh dobel hold. Balik chat_id yang
-    dipromosikan atau None."""
+def notify_lock_open():
+    """Kunci terbuka: kabari SEMUA penunggu antrean bahwa kunci sudah
+    terbuka dan siapa cepat dia dapat (FCFS) — TANPA reservasi untuk
+    siapa pun. Setelah dikabari, daftar penunggu dikosongkan.
+    Balik jumlah penunggu yang dikabari."""
     with DATA_LOCK:
         if is_paused():
-            return None
+            return 0
         if active_order():
-            return None
+            return 0
         orders = load_orders()
         if any(isinstance(o, dict) and o.get("status") == "queued" for o in orders):
-            return None
+            return 0
         if load_entry_hold():
-            return None
+            return 0
         waiters = load_queue_waiters()
         if not waiters:
-            return None
-        first = waiters[0]
-        save_queue_waiters(waiters[1:])
-        entry = {"chat_id": int(first["chat_id"]),
-                 "user_id": int(first.get("user_id") or first["chat_id"]),
-                 "quantity": None, "created_at": int(time.time()),
-                 "expires_at": int(time.time()) + TNOD_ENTRY_WINDOW}
-        save_entry_hold(entry)
+            return 0
+        save_queue_waiters([])
+        for w in waiters:
+            try:
+                send_message(w["chat_id"],
+                             "🔓 Kunci sudah terbuka! Siapa cepat dia dapat — tekan 🛒 Order sekarang, lalu kirim kode referral kamu dalam 10 menit.",
+                             reply_markup=start_keyboard())
+            except Exception:
+                pass
         try:
-            send_message(entry["chat_id"],
-                         "🎉 Giliran kamu tiba!\n\n"
-                         "Sekarang kamu pegang kunci 10 menit untuk kirim kode referral.\n"
-                         "Tekan 🛒 Order, pilih jumlah (10 atau 30 reff), lalu kirim kode referral kamu ya.\n"
-                         "Contoh: TRTN1_EPYLE63BT\n"
-                         "Kalau lewat 10 menit, kunci lepas dan giliran pindah ke antrean berikutnya.",
-                         reply_markup=start_keyboard())
+            send_message(ADMIN_CHAT_ID,
+                         "🔓 Kunci terbuka — %d penunggu antrean sudah dikabari (siapa cepat dia dapat). Sisa penunggu: 0." % len(waiters))
         except Exception:
             pass
-        remaining = load_queue_waiters()
-        try:
-            send_message(ADMIN_CHAT_ID, "🎉 Penunggu antrean sudah dikabari gilirannya tiba dan pegang kunci 10 menit. Sisa penunggu: %d." % len(remaining))
-        except Exception:
-            pass
-        log("promosi penunggu %s ke entry" % entry["chat_id"])
-        return entry["chat_id"]
+        log("kunci terbuka, kabar ke %d penunggu antrean" % len(waiters))
+        return len(waiters)
 
 def sweep_entry_hold():
     """Kedaluarsa kunci entry 10 menit: hapus entry + state kode
-    pemegang, kabari pemegang, promosikan penunggu pertama. Beku
-    saat jeda (entry tidak kedaluwarsa selama layanan dijeda).
+    pemegang, kabari pemegang, lalu kabari semua penunggu bahwa kunci
+    sudah terbuka (FCFS, tanpa reservasi). Beku saat jeda (entry
+    tidak kedaluwarsa selama layanan dijeda).
     Balik chat_id yang kedaluwarsa atau None."""
     with DATA_LOCK:
         if is_paused():
@@ -839,15 +830,15 @@ def sweep_entry_hold():
         except Exception:
             pass
         log("entry %s kedaluwarsa" % holder)
-        maybe_promote_waiter()
+        notify_lock_open()
         return holder
 
 def advance_turn():
     """Majukan giliran: order queued -> QRIS dulu; kalau tidak ada,
-    promosikan penunggu antrean pertama ke entry 10 menit."""
+    kabari semua penunggu antrean bahwa kunci sudah terbuka (FCFS)."""
     advanced = advance_queue()
     if advanced is None:
-        maybe_promote_waiter()
+        notify_lock_open()
     return advanced
 
 
@@ -968,7 +959,7 @@ def info_text():
             "yang sudah masuk tetap aman dan lanjut setelah jeda dibuka. "
             "Pembeli yang mencoba order saat jeda akan dikabari begitu layanan buka lagi.\n"
             "11. Pembeli hanya diminta kode referral, tidak diminta data pribadi lain.\n"
-            "12. Ketuk Order langsung pegang kunci 10 menit untuk kirim kode; kalau habis, kunci lepas otomatis dan giliran pindah ke antrean berikutnya. Order yang belum dibayar bisa dibatalkan dengan /batal atau /cancel." % PRODUCT_NAME)
+            "12. Ketuk Order langsung pegang kunci 10 menit untuk kirim kode; kalau habis, kunci lepas otomatis dan semua penunggu dikabari kunci sudah terbuka, siapa cepat dia dapat. Order yang belum dibayar bisa dibatalkan dengan /batal atau /cancel." % PRODUCT_NAME)
 
 def my_orders_text(chat_id):
     mine = [o for o in load_orders() if o.get("buyer_chat_id") == chat_id]
@@ -1101,9 +1092,9 @@ def ask_quantity(chat_id):
     if mine_queued:
         pos = queue_position(mine_queued[0], orders)
         if pos <= 0:
-            txt = "⏳ Order kamu sudah di depan antrean, giliranmu segera tiba. Bot kabari begitu giliranmu tiba ya."
+            txt = "⏳ Order kamu sudah di depan antrean, QRIS segera diterbitkan. Bot kabari begitu QRIS kamu siap ya."
         else:
-            txt = "⏳ Order kamu masih di antrean #%d. Bot kabari begitu giliranmu tiba ya." % pos
+            txt = "⏳ Order kamu masih di antrean #%d. Bot kabari begitu QRIS kamu diterbitkan ya." % pos
         send_message(chat_id, txt, reply_markup=start_keyboard())
         return
     entry = load_entry_hold()
@@ -1121,14 +1112,14 @@ def ask_quantity(chat_id):
     pos = queue_waiter_position(chat_id)
     if pos > 0:
         send_message(chat_id,
-                     "⏳ Kamu masih di antrean #%d. Bot kabari begitu giliranmu tiba, jadi tidak perlu bolak-balik cek ya." % pos,
+                     "⏳ Kamu masih di antrean #%d. Bot kabari begitu kunci terbuka, siapa cepat dia dapat ya, jadi tidak perlu bolak-balik cek." % pos,
                      reply_markup=start_keyboard())
         return
     if _turn_busy(orders):
         add_queue_waiter(chat_id, chat_id)
         pos = queue_waiter_position(chat_id)
         send_message(chat_id,
-                     "⏳ Ada order lain yang sedang dikerjakan. Kamu masuk antrean #%d — bot kabari begitu giliranmu tiba, tidak perlu bayar dulu." % pos,
+                     "⏳ Ada order lain yang sedang dikerjakan. Kamu masuk antrean #%d — bot kabari begitu kunci terbuka, siapa cepat dia dapat ya, jadi tidak perlu bayar dulu." % pos,
                      reply_markup=start_keyboard())
         return
     set_entry_hold(chat_id, chat_id)
@@ -1179,7 +1170,7 @@ def handle_referral_code(chat_id, user_id, code):
     pos = queue_waiter_position(chat_id)
     if pos > 0:
         send_message(chat_id,
-                     "⏳ Kamu masih di antrean #%d. Nanti begitu giliranmu tiba bot kabari, baru kirim kode itu ya." % pos,
+                     "⏳ Kamu masih di antrean #%d. Nanti begitu kunci terbuka bot kabari, siapa cepat dia dapat — baru kirim kode itu ya." % pos,
                      reply_markup=start_keyboard())
         return
     if not in_flow:
@@ -1229,7 +1220,7 @@ def handle_referral_code(chat_id, user_id, code):
             order.get("order_id"), order.get("referral_code"), quantity, queue_text(order)))
     else:
         text = ("✅ Order %s diterima.\nKode referral: %s\nJumlah: %d reff\n\n%s\n"
-                "Kamu belum perlu bayar. Bot kabari saat giliranmu tiba." % (
+                "Kamu belum perlu bayar. Bot kabari begitu QRIS kamu diterbitkan." % (
                     order.get("order_id"), order.get("referral_code"), quantity, queue_text(order)))
     send_message(chat_id, text, reply_markup=start_keyboard())
     send_message(ADMIN_CHAT_ID, "🆕 Order baru %s — kode %s — %s" % (
@@ -1509,7 +1500,7 @@ def handle_message(msg):
         pos = queue_waiter_position(chat_id)
         if pos > 0:
             send_message(chat_id,
-                         "⏳ Kamu masih di antrean #%d. Nanti begitu giliranmu tiba bot kabari, baru kirim kode itu ya." % pos,
+                         "⏳ Kamu masih di antrean #%d. Nanti begitu kunci terbuka bot kabari, siapa cepat dia dapat — baru kirim kode itu ya." % pos,
                          reply_markup=start_keyboard())
         else:
             send_message(chat_id,
