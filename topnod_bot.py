@@ -1896,12 +1896,11 @@ def handle_callback(cb):
                 pass
 
 def handle_broadcast(chat_id, text):
-    """Perintah /broadcast <teks> (admin saja). Kirim teks ke semua
-    kontak TopNod yang dikenal: pembeli dari orders.json + penunggu
-    antrean + penunggu jeda + pemegang entry. users.json TIDAK dipakai
-    sebagai sumber (kosong). Duplikat dihitung sekali, admin tidak
-    ikut. Kirim gagal ke satu orang dilewati dan dihitung gagal.
-    Balas ringkasan hitungan ke admin."""
+    """Perintah /broadcast <teks> (admin saja). Kirim teks ke SEMUA
+    pengguna yang pernah /start (seen_users.json) + pembeli dari
+    orders.json + penunggu antrean + penunggu jeda + pemegang entry.
+    Duplikat dihitung sekali, admin tidak ikut. Kirim gagal ke satu
+    orang dilewati dan dihitung gagal. Balas ringkasan hitungan ke admin."""
     if chat_id != ADMIN_CHAT_ID:
         send_message(chat_id, "⛔ Akses ditolak.")
         return
@@ -1910,6 +1909,11 @@ def handle_broadcast(chat_id, text):
         send_message(chat_id, "Cara pakai: /broadcast <teks>")
         return
     targets = set()
+    for cid in load_seen_users():
+        try:
+            targets.add(int(cid))
+        except Exception:
+            pass
     for o in load_orders():
         if isinstance(o, dict) and o.get("buyer_chat_id"):
             try:
