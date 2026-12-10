@@ -1134,6 +1134,36 @@ check("voting: pelanggan tidak lihat hasil", "Hasil sementara" not in b.vote_tex
 check("voting: setelah pilih cuma konfirmasi", "Terima kasih, suaramu tercatat." in b.vote_text(my_choice="open") and "Pilihanmu: ✅ Buka layanan" in b.vote_text(my_choice="open") and "Hasil sementara" not in b.vote_text(my_choice="open"), b.vote_text(my_choice="open"))
 check("voting: setelah pilih tutup cuma konfirmasi", "Terima kasih, suaramu tercatat." in b.vote_text(my_choice="closed") and "Pilihanmu: ❌ Jangan buka dulu" in b.vote_text(my_choice="closed") and "Hasil sementara" not in b.vote_text(my_choice="closed"), b.vote_text(my_choice="closed"))
 
+# Fitur I3: /voting bisa isi angka baru tiap kali (event sampai 15 Des 2026)
+check("voting: angka default 3.5-5.4", "$3.5 sampai $5.4" in b.vote_question(), b.vote_question())
+check("voting: angka baru 4.0-6.2", "$4.0 sampai $6.2" in b.vote_question("4.0", "6.2"), b.vote_question("4.0", "6.2"))
+check("voting: parse kosong", b.parse_vote_args("") == (None, None), str(b.parse_vote_args("")))
+check("voting: parse 4.0 6.2", b.parse_vote_args("4.0 6.2") == ("4.0", "6.2"), str(b.parse_vote_args("4.0 6.2")))
+check("voting: parse $4,0 $6,2", b.parse_vote_args("$4,0 $6,2") == ("4.0", "6.2"), str(b.parse_vote_args("$4,0 $6,2")))
+try:
+    b.parse_vote_args("4.0")
+    check("voting: parse satu angka ditolak", False, "tidak error")
+except Exception:
+    check("voting: parse satu angka ditolak", True)
+reset_data()
+b.save_seen_users({"4001": {"username": "UserSatu", "first_name": "Satu", "first_seen": 1},
+                   str(b.ADMIN_CHAT_ID): {"username": "adminsendy", "first_name": "Admin", "first_seen": 1}})
+SENT.clear()
+KB.clear()
+b.start_vote(b.ADMIN_CHAT_ID, "4.0", "6.2")
+check("voting: angka baru terkirim ke pengguna", any("$4.0 sampai $6.2" in x for x in buyer_texts(4001)), str(buyer_texts(4001)))
+check("voting: angka baru tersimpan", b.load_vote().get("low") == "4.0" and b.load_vote().get("high") == "6.2", str(b.load_vote()))
+check("voting: admin tahu angka baru", any("Angka: $4.0 sampai $6.2" in x for x in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+SENT.clear()
+b.start_vote(b.ADMIN_CHAT_ID)
+check("voting: tanpa angka pakai angka terakhir", any("$4.0 sampai $6.2" in x for x in buyer_texts(4001)), str(buyer_texts(4001)))
+SENT.clear()
+b.handle_message({"chat": {"id": b.ADMIN_CHAT_ID}, "from": {"id": b.ADMIN_CHAT_ID, "username": "adminsendy"}, "text": "/voting 5.0 7.0"})
+check("voting: perintah /voting 5.0 7.0 jalan", any("$5.0 sampai $7.0" in x for x in buyer_texts(4001)), str(buyer_texts(4001)))
+SENT.clear()
+b.handle_message({"chat": {"id": b.ADMIN_CHAT_ID}, "from": {"id": b.ADMIN_CHAT_ID, "username": "adminsendy"}, "text": "/voting 5.0"})
+check("voting: perintah /voting satu angka dibalas cara pakai", any("Cara pakai: /voting" in x for x in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+
 # grep: pesan reservasi giliran dan fungsi promosi tidak ada lagi
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "topnod_bot.py")).read()
 check("tidak ada teks Giliran kamu tiba", "Giliran kamu tiba" not in _src)
