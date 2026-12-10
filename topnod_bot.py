@@ -41,7 +41,29 @@ TNOD_ENTRY_WINDOW = 600  # kunci 10 menit untuk kirim kode referral
 PID_FILE = os.path.join(BASE_DIR, "topnod_bot.pid")
 
 PRICE_PER_REF = 1000
+REPEAT_30_PRICE = 25000  # repeat order 30 reff bagi yang sudah pernah beli 30
 QUANTITY_CHOICES = (10, 30)
+
+def has_bought_30(chat_id, orders=None):
+    """True kalau chat_id sudah pernah BAYAR order 30 reff (working/done
+    atau ada bukti bayar). Order batal dan QRIS belum dibayar tidak dihitung."""
+    for o in (orders if orders is not None else load_orders()):
+        if not isinstance(o, dict):
+            continue
+        if int(o.get("buyer_chat_id") or 0) != int(chat_id):
+            continue
+        if int(o.get("quantity") or 0) != 30:
+            continue
+        if o.get("status") in ("working", "done") or o.get("karuhun_paid_amount") or o.get("paid_at"):
+            return True
+    return False
+
+def price_for(chat_id, quantity, orders=None):
+    """Harga order: 30 reff repeat (sudah pernah beli 30) Rp25.000,
+    selebihnya Rp1.000/reff."""
+    if int(quantity) == 30 and has_bought_30(chat_id, orders):
+        return REPEAT_30_PRICE
+    return int(quantity) * PRICE_PER_REF
 DAILY_SLOTS = 5
 ADMIN_CHAT_ID = 581445854
 KARUHUN_BASE = "https://kqris.web.id"
@@ -1002,7 +1024,7 @@ def create_order(chat_id, user_id, referral_code, quantity=10, orders=None):
         now = int(time.time())
         order = {"order_id": next_order_id(orders), "buyer_chat_id": chat_id,
                  "buyer_id": user_id, "referral_code": code,
-                 "quantity": quantity, "price": quantity * PRICE_PER_REF,
+                 "quantity": quantity, "price": price_for(chat_id, quantity, orders),
                  "status": "queued", "progress": 0, "started": False,
                  "created_at": now, "karuhun_regen_count": 0}
         orders.append(order)
@@ -1228,7 +1250,9 @@ def karuhun_reconcile_once():
     karuhun_poll_once()
 
 # ---------------------------------------------------------------- teks
-def start_text():
+def start_text(chat_id=None):
+    repeat30 = bool(chat_id) and has_bought_30(chat_id)
+    price30 = "Rp25.000 (harga repeat order, khusus kamu yang sudah pernah beli 30 reff)" if repeat30 else "Rp30.000"
     paused_note = ("\n⏸ Layanan sedang JEDA/istirahat 😴\n"
                    "   Order baru belum bisa dibuat, coba lagi nanti ya 🙏\n"
                    "   (Kamu akan dikabari begitu layanan buka lagi 🔔)\n"
@@ -1238,7 +1262,7 @@ def start_text():
             "\n"
             "💰 Harga: Rp1.000/reff\n"
             "   • ✨ 10 reff = Rp10.000\n"
-            "   • ✨ 30 reff = Rp30.000\n"
+            "   • ✨ 30 reff = %s\n"
             "\n"
             "🎟️ Admin hanya menerima 5 order per hari\n"
             "%s\n"
@@ -1251,7 +1275,7 @@ def start_text():
             "📩 1 order = 1 kode referral kamu\n"
             "👤 Admin akan daftarkan akun pakai kode itu\n"
             "📈 Progres dilaporkan per 5 reff" % (
-                stock_line(), paused_note))
+                price30, stock_line(), paused_note))
 
 def start_keyboard():
     return url_keyboard([
@@ -1259,10 +1283,12 @@ def start_keyboard():
         [("ℹ️ Info", "info"), ("👤 Akun Saya", "akun")],
     ])
 
-def info_text():
+def info_text(chat_id=None):
+    repeat30 = bool(chat_id) and has_bought_30(chat_id)
+    price30 = "Rp25.000 (harga repeat order kamu)" if repeat30 else "Rp30.000"
     return ("ℹ️ Info — Open Jasa Reff Topnod\n\n"
             "%s\n\n"
-            "💰 Rp1.000/reff: 10 reff = Rp10.000, 30 reff = Rp30.000.\n"
+            "💰 Rp1.000/reff: 10 reff = Rp10.000, 30 reff = %s.\n"
             "🎟️ Admin hanya menerima 5 order per hari, 1 kode referral = 1 order/hari, reset jam 12:00 siang besok.\n"
             "⏱️ Estimasi pengerjaan 1-2 jam (estimasi saja, bukan janji pasti).\n"
             "📋 Antrean: satu order dikerjakan sampai selesai, baru lanjut "
@@ -1273,7 +1299,7 @@ def info_text():
             "📜 Syarat & Ketentuan\n"
             "1. 1 kode referral = 1 order per hari, reset jam 12:00 siang besok.\n"
             "2. Maksimal 30 referral per 1 kode referral per hari.\n"
-            "3. Pilihan order: 10 reff Rp10.000 atau 30 reff Rp30.000.\n"
+            "3. Pilihan order: 10 reff Rp10.000 atau 30 reff Rp30.000 (repeat order 30 reff Rp25.000 bagi yang sudah pernah beli 30 reff).\n"
             "4. Admin hanya menerima 5 order per hari; kalau habis, coba lagi setelah jam 12:00 siang besok.\n"
             "5. Kode referral harus diawali TRTN.\n"
             "6. Order dikerjakan satu per satu sesuai antrean; pembeli bayar "
@@ -1285,7 +1311,7 @@ def info_text():
             "yang sudah masuk tetap aman dan lanjut setelah jeda dibuka. "
             "Pembeli yang mencoba order saat jeda akan dikabari begitu layanan buka lagi.\n"
             "11. Pembeli hanya diminta kode referral, tidak diminta data pribadi lain.\n"
-            "12. Ketuk Order langsung pegang kunci 10 menit untuk kirim kode; kalau habis, kunci lepas otomatis dan semua penunggu dikabari kunci sudah terbuka, siapa cepat dia dapat. Order yang belum dibayar bisa dibatalkan dengan /batal atau /cancel." % PRODUCT_NAME)
+            "12. Ketuk Order langsung pegang kunci 10 menit untuk kirim kode; kalau habis, kunci lepas otomatis dan semua penunggu dikabari kunci sudah terbuka, siapa cepat dia dapat. Order yang belum dibayar bisa dibatalkan dengan /batal atau /cancel." % (PRODUCT_NAME, price30))
 
 def my_orders_text(chat_id):
     mine = [o for o in load_orders() if o.get("buyer_chat_id") == chat_id]
@@ -1368,10 +1394,10 @@ def admin_keyboard():
 
 # ---------------------------------------------------------------- handler
 def handle_start(chat_id):
-    send_message(chat_id, start_text(), reply_markup=start_keyboard())
+    send_message(chat_id, start_text(chat_id), reply_markup=start_keyboard())
 
 def handle_info(chat_id):
-    send_message(chat_id, info_text(), reply_markup=start_keyboard())
+    send_message(chat_id, info_text(chat_id), reply_markup=start_keyboard())
 
 def handle_akun(chat_id):
     send_message(chat_id, my_orders_text(chat_id), reply_markup=start_keyboard())
@@ -1394,12 +1420,13 @@ def _turn_busy(orders=None):
     return False
 
 def _show_qty_picker(chat_id):
+    label30 = "30 reff — Rp25.000 (repeat)" if has_bought_30(chat_id) else "30 reff — Rp30.000"
     send_message(chat_id,
                  "🛒 Order — Open Jasa Reff Topnod\n\n"
                  "Pilih jumlah reff (Rp1.000/reff):",
                  reply_markup=url_keyboard([
                      [("10 reff — Rp10.000", "qty:10")],
-                     [("30 reff — Rp30.000", "qty:30")],
+                     [(label30, "qty:30")],
                  ]))
 
 def ask_quantity(chat_id):
@@ -1487,7 +1514,7 @@ def ask_referral(chat_id, quantity):
                  "Admin akan daftarkan %d akun pakai kode itu, progres dilaporkan per 5.\n\n"
                  "⏳ Kamu punya 10 menit untuk kirim kode.\n"
                  "Ketik /batal untuk batal." % (
-                     quantity, "{:,}".format(quantity * PRICE_PER_REF).replace(",", "."),
+                     quantity, "{:,}".format(price_for(chat_id, quantity)).replace(",", "."),
                      quantity))
 
 def handle_referral_code(chat_id, user_id, code, username=None, first_name=None):
@@ -1792,7 +1819,7 @@ def handle_callback(cb):
     if data == "order":
         ask_quantity(chat_id)
     elif data == "info":
-        edit_message(chat_id, msg_id, info_text(), reply_markup=start_keyboard())
+        edit_message(chat_id, msg_id, info_text(chat_id), reply_markup=start_keyboard())
     elif data == "akun":
         edit_message(chat_id, msg_id, my_orders_text(chat_id), reply_markup=start_keyboard())
     elif data == "admin":
