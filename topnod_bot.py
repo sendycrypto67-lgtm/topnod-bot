@@ -35,6 +35,7 @@ QUEUE_WAITERS_FILE = os.path.join(BASE_DIR, "queue_waiters.json")
 MAX_QUEUE_WAITERS = 500
 ENTRY_HOLD_FILE = os.path.join(BASE_DIR, "entry_hold.json")
 FEEDBACKS_FILE = os.path.join(BASE_DIR, "feedbacks.json")
+VOTE_FILE = os.path.join(BASE_DIR, "vote.json")
 FEEDBACK_MAX_LEN = 500  # maksimal karakter feedback pembeli
 TNOD_ENTRY_WINDOW = 600  # kunci 10 menit untuk kirim kode referral
 PID_FILE = os.path.join(BASE_DIR, "topnod_bot.pid")
@@ -402,6 +403,95 @@ def notify_pause_all():
             fail += 1
     log("notif jeda otomatis ke %d orang (%d gagal)" % (ok, fail))
     return ok, fail
+
+VOTE_QUESTION = ("📊 Voting: Layanan TopNod hari ini?\n"
+               "Hari ini full 30 reff, rata-rata masih dapat $3.5 sampai $5.4.\n"
+               "Layanan dibuka atau tidak?")
+
+def load_vote():
+    return _load_json_with_backup(VOTE_FILE, {})
+
+def save_vote(vote):
+    _save_json(VOTE_FILE, vote or {})
+
+def vote_tally(vote=None):
+    votes = (vote or load_vote()).get("votes") or {}
+    return (sum(1 for v in votes.values() if v == "open"),
+            sum(1 for v in votes.values() if v == "closed"))
+
+def vote_keyboard():
+    return url_keyboard([[("✅ Buka layanan", "vote:open"),
+                          ("❌ Jangan buka dulu", "vote:closed")]])
+
+def vote_text(vote=None, my_choice=None):
+    vote = vote or load_vote()
+    open_n, closed_n = vote_tally(vote)
+    text = VOTE_QUESTION + "\n\nHasil sementara: ✅ Buka layanan: %d suara | ❌ Jangan buka dulu: %d suara" % (open_n, closed_n)
+    if my_choice == "open":
+        text += "\n\nPilihanmu: ✅ Buka layanan"
+    elif my_choice == "closed":
+        text += "\n\nPilihanmu: ❌ Jangan buka dulu"
+    return text
+
+def start_vote(admin_id):
+    """Admin kirim voting ke semua pengguna yang pernah /start
+    (seen_users.json, admin tidak ikut). Voting baru menghapus suara
+    lama. Balik (terkirim, gagal)."""
+    if admin_id != ADMIN_CHAT_ID:
+        send_message(admin_id, "⛔ Akses ditolak.")
+        return 0, 0
+    vote = {"active": True, "votes": {}, "sent_at": int(time.time())}
+    save_vote(vote)
+    seen = load_seen_users()
+    targets = []
+    for key in seen:
+        try:
+            cid = int(key)
+        except Exception:
+            continue
+        if cid != ADMIN_CHAT_ID:
+            targets.append(cid)
+    ok = 0
+    fail = 0
+    for cid in sorted(targets):
+        try:
+            res = send_message(cid, vote_text(vote), reply_markup=vote_keyboard())
+            if isinstance(res, dict) and res.get("ok"):
+                ok += 1
+            else:
+                fail += 1
+        except Exception:
+            fail += 1
+    send_message(admin_id, "📊 Voting dikirim ke %d pengguna (%d gagal). Hasil masuk dikabari ke kamu." % (ok, fail))
+    log("voting dikirim ke %d pengguna (%d gagal)" % (ok, fail))
+    return ok, fail
+
+def handle_vote_button(chat_id, choice, msg_id):
+    """Satu orang satu suara, boleh ganti pilihan. Hasil sementara
+    tampil di pesan votingnya, admin dikabari hasil terbarunya."""
+    vote = load_vote()
+    if not vote.get("active"):
+        send_message(chat_id, "Voting belum ada atau sudah ditutup.")
+        return
+    if choice not in ("open", "closed"):
+        return
+    votes = vote.get("votes") or {}
+    votes[str(chat_id)] = choice
+    vote["votes"] = votes
+    save_vote(vote)
+    open_n, closed_n = vote_tally(vote)
+    try:
+        edit_message(chat_id, msg_id, vote_text(vote, my_choice=choice),
+                     reply_markup=vote_keyboard())
+    except Exception:
+        pass
+    seen = load_seen_users().get(str(chat_id)) or {}
+    label = ("@" + seen.get("username")) if seen.get("username") else (seen.get("first_name") or str(chat_id))
+    send_message(ADMIN_CHAT_ID,
+                 "📊 Voting: %s pilih %s.\nHasil sementara: ✅ Buka layanan: %d suara | ❌ Jangan buka dulu: %d suara (total %d)." % (
+                     label, "✅ Buka layanan" if choice == "open" else "❌ Jangan buka dulu",
+                     open_n, closed_n, open_n + closed_n))
+    log("voting %s pilih %s (%d-%d)" % (chat_id, choice, open_n, closed_n))
 
 # ---------------------------------------------------------------- kunci entry 10 menit + penunggu antrean
 def load_entry_hold():
@@ -1215,6 +1305,10 @@ def admin_text():
     done = [o for o in orders if o.get("status") == "done"]
     if done:
         lines.append("\n✅ Selesai hari ini: %d order" % len(done))
+    _vote = load_vote()
+    if _vote.get("active"):
+        _o, _c = vote_tally(_vote)
+        lines.append("\n📊 Voting: ✅ Buka %d | ❌ Jangan buka %d (total %d suara)" % (_o, _c, _o + _c))
     return "\n".join(lines)
 
 def admin_keyboard():
@@ -1228,6 +1322,7 @@ def admin_keyboard():
         rows.append([("⏸ Jeda layanan", "pause")])
     if unpaid_holding_orders(orders):
         rows.append([("❌ Batalkan order", "cancel_unpaid")])
+    rows.append([("📊 Kirim Voting", "send_vote")])
     for o in working:
         oid = o.get("order_id")
         qty = int(o.get("quantity") or 10)
@@ -1710,6 +1805,17 @@ def handle_callback(cb):
             advance_turn()
         except Exception as e:
             log("advance setelah buka gagal: %s" % e)
+    elif data == "send_vote":
+        if chat_id != ADMIN_CHAT_ID:
+            send_message(chat_id, "⛔ Akses ditolak.")
+            return
+        start_vote(chat_id)
+        try:
+            edit_message(chat_id, msg_id, admin_text(), reply_markup=admin_keyboard())
+        except Exception:
+            pass
+    elif data.startswith("vote:"):
+        handle_vote_button(chat_id, data.split(":", 1)[1], msg_id)
     elif data == "cancel_unpaid":
         if chat_id != ADMIN_CHAT_ID:
             send_message(chat_id, "⛔ Akses ditolak.")
@@ -1829,6 +1935,9 @@ def handle_message(msg):
     if text.startswith("/admin"):
         handle_admin(chat_id)
         return
+    if text.startswith("/voting"):
+        start_vote(chat_id)
+        return
     if text == "/broadcast" or text.startswith("/broadcast "):
         handle_broadcast(chat_id, text[len("/broadcast"):])
         return
@@ -1913,6 +2022,7 @@ def main():
         {"command": "info", "description": "Tentang layanan & informasi"},
         {"command": "admin", "description": "Panel admin"},
         {"command": "broadcast", "description": "Kirim pengumuman ke semua pengguna (admin)"},
+            {"command": "voting", "description": "Kirim voting buka layanan ke semua pengguna (admin)"},
     ]})
     if res.get("ok"):
         res2 = tg_call("setMyCommands", {"commands": [
@@ -1920,6 +2030,7 @@ def main():
             {"command": "info", "description": "Tentang layanan & informasi"},
             {"command": "admin", "description": "Panel admin"},
             {"command": "broadcast", "description": "Kirim pengumuman ke semua pengguna (admin)"},
+            {"command": "voting", "description": "Kirim voting buka layanan ke semua pengguna (admin)"},
         ], "scope": {"type": "all_private_chats"}})
         if res2.get("ok"):
             tg_call("setChatMenuButton", {"menu_button": {"type": "commands"}})
