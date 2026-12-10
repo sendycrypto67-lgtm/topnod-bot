@@ -79,7 +79,8 @@ def reset_data():
               "paused.json", "paused.json.bak",
               "pause_waiters.json", "pause_waiters.json.bak",
               "queue_waiters.json", "queue_waiters.json.bak",
-              "entry_hold.json", "entry_hold.json.bak"):
+              "entry_hold.json", "entry_hold.json.bak",
+              "vote.json", "vote.json.bak"):
         try:
             os.remove(os.path.join(TMP, f))
         except FileNotFoundError:
@@ -1088,6 +1089,45 @@ if b.business_today() == "2026-12-09":
     check("ID order setelah 001-003 jadi 004, bukan 003 lagi", b.next_order_id(_o) == "TN-20261209-004", b.next_order_id(_o))
     check("ID order loncat tetap 004", b.next_order_id([_o[0], _o[2]]) == "TN-20261209-004", b.next_order_id([_o[0], _o[2]]))
     check("ID order dobel di daftar tetap unik", b.next_order_id(_o + [_o[2]]) == "TN-20261209-004", b.next_order_id(_o + [_o[2]]))
+
+# Fitur I: voting buka layanan (1 orang 1 suara, boleh ganti, hasil ke admin)
+def _vote_cbs(chat_id):
+    out = []
+    for (c, kb) in KB:
+        if c == chat_id and kb:
+            for row in kb.get("inline_keyboard", []):
+                for btn in row:
+                    if btn.get("callback_data"):
+                        out.append(btn["callback_data"])
+    return out
+check("voting: pertanyaan ada $3.5-$5.4", "$3.5 sampai $5.4" in b.VOTE_QUESTION and "Layanan dibuka atau tidak" in b.VOTE_QUESTION, b.VOTE_QUESTION)
+reset_data()
+b.save_seen_users({"4001": {"username": "UserSatu", "first_name": "Satu", "first_seen": 1},
+                   "4002": {"username": "", "first_name": "Dua", "first_seen": 1},
+                   str(b.ADMIN_CHAT_ID): {"username": "adminsendy", "first_name": "Admin", "first_seen": 1}})
+SENT.clear()
+KB.clear()
+_ok, _fail = b.start_vote(b.ADMIN_CHAT_ID)
+check("voting: dikirim ke 2 pengguna", (_ok, _fail) == (2, 0), str((_ok, _fail)))
+check("voting: pengguna 4001 terima pertanyaan", any("Voting: Layanan TopNod hari ini" in x for x in buyer_texts(4001)), str(buyer_texts(4001)))
+check("voting: tombol buka dan jangan buka", "vote:open" in _vote_cbs(4001) and "vote:closed" in _vote_cbs(4001), str(_vote_cbs(4001)))
+check("voting: admin tidak terima voting", not any("Voting: Layanan TopNod hari ini" in x for x in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+check("voting: admin tahu jumlah terkirim", any("Voting dikirim ke 2 pengguna (0 gagal)" in x for x in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+SENT.clear()
+b.handle_callback({"id": "cb-v1", "data": "vote:open", "from": {"username": "UserSatu", "first_name": "Satu"}, "message": {"chat": {"id": 4001}, "message_id": 5}})
+check("voting: suara 4001 tercatat buka", b.load_vote().get("votes", {}).get("4001") == "open", str(b.load_vote()))
+check("voting: admin dikabari hasil 1-0", any("Buka layanan: 1 suara" in x and "Jangan buka dulu: 0 suara" in x for x in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+b.handle_callback({"id": "cb-v2", "data": "vote:closed", "from": {"username": "", "first_name": "Dua"}, "message": {"chat": {"id": 4002}, "message_id": 6}})
+check("voting: hasil 1-1", b.vote_tally() == (1, 1), str(b.vote_tally()))
+b.handle_callback({"id": "cb-v3", "data": "vote:open", "from": {"username": "", "first_name": "Dua"}, "message": {"chat": {"id": 4002}, "message_id": 6}})
+check("voting: ganti pilihan jadi 2-0", b.vote_tally() == (2, 0) and b.load_vote().get("votes", {}).get("4002") == "open", str(b.vote_tally()))
+SENT.clear()
+b.start_vote(999)
+check("voting: bukan admin ditolak", not any("Voting dikirim" in x for x in buyer_texts(999)) and any("Akses ditolak" in x for x in buyer_texts(999)), str(buyer_texts(999)))
+reset_data()
+SENT.clear()
+b.handle_callback({"id": "cb-v4", "data": "vote:open", "from": {}, "message": {"chat": {"id": 4001}, "message_id": 5}})
+check("voting: tanpa voting aktif ditolak", any("Voting belum ada" in x for x in buyer_texts(4001)), str(buyer_texts(4001)))
 
 # grep: pesan reservasi giliran dan fungsi promosi tidak ada lagi
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "topnod_bot.py")).read()
