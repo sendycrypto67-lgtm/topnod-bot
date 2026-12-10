@@ -424,13 +424,14 @@ def vote_keyboard():
                           ("❌ Jangan buka dulu", "vote:closed")]])
 
 def vote_text(vote=None, my_choice=None):
-    vote = vote or load_vote()
-    open_n, closed_n = vote_tally(vote)
-    text = VOTE_QUESTION + "\n\nHasil sementara: ✅ Buka layanan: %d suara | ❌ Jangan buka dulu: %d suara" % (open_n, closed_n)
+    """Teks voting untuk pelanggan: HASIL DISEMBUNYIKAN, pelanggan
+    hanya pilih tanpa tahu suara terbanyak. Hasil hanya ke admin
+    (notif per suara masuk + panel admin)."""
+    text = VOTE_QUESTION
     if my_choice == "open":
-        text += "\n\nPilihanmu: ✅ Buka layanan"
+        text += "\n\nTerima kasih, suaramu tercatat.\nPilihanmu: ✅ Buka layanan"
     elif my_choice == "closed":
-        text += "\n\nPilihanmu: ❌ Jangan buka dulu"
+        text += "\n\nTerima kasih, suaramu tercatat.\nPilihanmu: ❌ Jangan buka dulu"
     return text
 
 def start_vote(admin_id):
