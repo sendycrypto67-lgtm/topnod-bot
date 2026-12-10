@@ -1129,6 +1129,11 @@ SENT.clear()
 b.handle_callback({"id": "cb-v4", "data": "vote:open", "from": {}, "message": {"chat": {"id": 4001}, "message_id": 5}})
 check("voting: tanpa voting aktif ditolak", any("Voting belum ada" in x for x in buyer_texts(4001)), str(buyer_texts(4001)))
 
+# Fitur I2: hasil voting disembunyikan dari pelanggan (hanya pilih, tanpa tahu suara terbanyak)
+check("voting: pelanggan tidak lihat hasil", "Hasil sementara" not in b.vote_text() and "suara" not in b.vote_text(), b.vote_text())
+check("voting: setelah pilih cuma konfirmasi", "Terima kasih, suaramu tercatat." in b.vote_text(my_choice="open") and "Pilihanmu: ✅ Buka layanan" in b.vote_text(my_choice="open") and "Hasil sementara" not in b.vote_text(my_choice="open"), b.vote_text(my_choice="open"))
+check("voting: setelah pilih tutup cuma konfirmasi", "Terima kasih, suaramu tercatat." in b.vote_text(my_choice="closed") and "Pilihanmu: ❌ Jangan buka dulu" in b.vote_text(my_choice="closed") and "Hasil sementara" not in b.vote_text(my_choice="closed"), b.vote_text(my_choice="closed"))
+
 # grep: pesan reservasi giliran dan fungsi promosi tidak ada lagi
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "topnod_bot.py")).read()
 check("tidak ada teks Giliran kamu tiba", "Giliran kamu tiba" not in _src)
