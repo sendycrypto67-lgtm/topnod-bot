@@ -404,9 +404,34 @@ def notify_pause_all():
     log("notif jeda otomatis ke %d orang (%d gagal)" % (ok, fail))
     return ok, fail
 
-VOTE_QUESTION = ("📊 Voting: Layanan TopNod hari ini?\n"
-               "Hari ini full 30 reff, rata-rata masih dapat $3.5 sampai $5.4.\n"
-               "Layanan dibuka atau tidak?")
+def vote_question(low=None, high=None):
+    """Pertanyaan voting, angkanya bisa diisi baru tiap kali
+    (/voting <bawah> <atas>); tanpa angka pakai angka terakhir,
+    awalnya $3.5 sampai $5.4. Event TopNod ini sampai 15 Des 2026."""
+    low = low or "3.5"
+    high = high or "5.4"
+    return ("📊 Voting: Layanan TopNod hari ini?\n"
+            "Hari ini full 30 reff, rata-rata masih dapat $%s sampai $%s.\n"
+            "Layanan dibuka atau tidak?" % (low, high))
+
+VOTE_QUESTION = vote_question()
+
+def parse_vote_args(args):
+    """Balik (bawah, atas) dari argumen /voting, atau (None, None)
+    kalau kosong. Terima '4.0 6.2', '$4,0 $6,2', '4.0-6.2'.
+    Satu angka saja atau bukan angka -> ValueError."""
+    import re
+    args = (args or "").strip()
+    if not args:
+        return None, None
+    nums = re.findall(r"\$?(\d+(?:[.,]\d+)?)", args)
+    if len(nums) != 2:
+        raise ValueError("butuh 2 angka")
+    low = nums[0].replace(",", ".")
+    high = nums[1].replace(",", ".")
+    float(low)
+    float(high)
+    return low, high
 
 def load_vote():
     return _load_json_with_backup(VOTE_FILE, {})
@@ -427,21 +452,26 @@ def vote_text(vote=None, my_choice=None):
     """Teks voting untuk pelanggan: HASIL DISEMBUNYIKAN, pelanggan
     hanya pilih tanpa tahu suara terbanyak. Hasil hanya ke admin
     (notif per suara masuk + panel admin)."""
-    text = VOTE_QUESTION
+    text = vote_question((vote or {}).get("low"), (vote or {}).get("high"))
     if my_choice == "open":
         text += "\n\nTerima kasih, suaramu tercatat.\nPilihanmu: ✅ Buka layanan"
     elif my_choice == "closed":
         text += "\n\nTerima kasih, suaramu tercatat.\nPilihanmu: ❌ Jangan buka dulu"
     return text
 
-def start_vote(admin_id):
+def start_vote(admin_id, low=None, high=None):
     """Admin kirim voting ke semua pengguna yang pernah /start
     (seen_users.json, admin tidak ikut). Voting baru menghapus suara
-    lama. Balik (terkirim, gagal)."""
+    lama. Angka baru (low, high) disimpan sebagai angka terakhir,
+    jadi /voting tanpa angka pakai angka terakhir. Balik (terkirim, gagal)."""
     if admin_id != ADMIN_CHAT_ID:
         send_message(admin_id, "⛔ Akses ditolak.")
         return 0, 0
-    vote = {"active": True, "votes": {}, "sent_at": int(time.time())}
+    prev = load_vote() or {}
+    low = low or prev.get("low") or "3.5"
+    high = high or prev.get("high") or "5.4"
+    vote = {"active": True, "votes": {}, "sent_at": int(time.time()),
+            "low": low, "high": high}
     save_vote(vote)
     seen = load_seen_users()
     targets = []
@@ -463,7 +493,7 @@ def start_vote(admin_id):
                 fail += 1
         except Exception:
             fail += 1
-    send_message(admin_id, "📊 Voting dikirim ke %d pengguna (%d gagal). Hasil masuk dikabari ke kamu." % (ok, fail))
+    send_message(admin_id, "📊 Voting dikirim ke %d pengguna (%d gagal). Angka: $%s sampai $%s. Hasil masuk dikabari ke kamu." % (ok, fail, low, high))
     log("voting dikirim ke %d pengguna (%d gagal)" % (ok, fail))
     return ok, fail
 
@@ -1937,7 +1967,12 @@ def handle_message(msg):
         handle_admin(chat_id)
         return
     if text.startswith("/voting"):
-        start_vote(chat_id)
+        try:
+            _low, _high = parse_vote_args(text[len("/voting"):])
+        except Exception:
+            send_message(chat_id, "Cara pakai: /voting [angka bawah] [angka atas]\nContoh: /voting 4.0 6.2\nTanpa angka, pakai angka terakhir.")
+            return
+        start_vote(chat_id, _low, _high)
         return
     if text == "/broadcast" or text.startswith("/broadcast "):
         handle_broadcast(chat_id, text[len("/broadcast"):])
