@@ -927,6 +927,42 @@ check("bc seen-only kedua ikut dapat", any(t == "Layanan buka lagi ya!" for t in
 check("bc pembeli tetap dapat", any(t == "Layanan buka lagi ya!" for t in buyer_texts(2210)), str(SENT))
 check("bc ringkasan semua pengguna", any(t == "Broadcast terkirim ke 3 orang, 0 gagal." for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
 
+# Fitur J: harga repeat order 30 reff Rp25.000 (pertama Rp30.000, seterusnya Rp25.000)
+reset_data()
+_now = int(time.time())
+b.save_orders([
+    {"order_id": "TN-20261209-002", "buyer_chat_id": 2310, "referral_code": "TRTN-RPT1", "quantity": 30, "price": 30000, "status": "done", "created_at": _now},
+    {"order_id": "TN-20261209-003", "buyer_chat_id": 2311, "referral_code": "TRTN-RPT2", "quantity": 10, "price": 10000, "status": "done", "created_at": _now},
+    {"order_id": "TN-20261209-004", "buyer_chat_id": 2312, "referral_code": "TRTN-RPT3", "quantity": 30, "price": 30000, "status": "cancelled", "created_at": _now},
+    {"order_id": "TN-20261209-005", "buyer_chat_id": 2313, "referral_code": "TRTN-RPT4", "quantity": 30, "price": 30000, "status": "awaiting_karuhun", "created_at": _now},
+])
+check("repeat: sudah beli 30 selesai -> layak", b.has_bought_30(2310) is True)
+check("repeat: cuma beli 10 -> tidak layak", b.has_bought_30(2311) is False)
+check("repeat: 30 batal -> tidak layak", b.has_bought_30(2312) is False)
+check("repeat: 30 belum bayar -> tidak layak", b.has_bought_30(2313) is False)
+check("repeat: harga 30 repeat 25000", b.price_for(2310, 30) == 25000, str(b.price_for(2310, 30)))
+check("repeat: harga 30 pertama 30000", b.price_for(2311, 30) == 30000, str(b.price_for(2311, 30)))
+check("repeat: harga 10 tetap 10000", b.price_for(2310, 10) == 10000, str(b.price_for(2310, 10)))
+check("repeat: /start repeat tampil 25.000", "Rp25.000" in b.start_text(2310) and "Rp30.000" not in b.start_text(2310), b.start_text(2310))
+check("repeat: /start baru tampil 30.000", "Rp30.000" in b.start_text(2311) and "Rp25.000" not in b.start_text(2311), b.start_text(2311))
+check("repeat: info repeat tampil 25.000", "Rp25.000" in b.info_text(2310), b.info_text(2310))
+SENT.clear()
+b._show_qty_picker(2310)
+check("repeat: tombol 30 repeat 25.000", any("30 reff — Rp25.000 (repeat)" in str(m) for m in KB), str(KB))
+SENT.clear()
+KB.clear()
+b._show_qty_picker(2311)
+check("repeat: tombol 30 baru 30.000", any("30 reff — Rp30.000" in str(m) for m in KB), str(KB))
+# create_order repeat 30 harganya 25000
+reset_data()
+b.save_orders([
+    {"order_id": "TN-20261209-002", "buyer_chat_id": 2310, "referral_code": "TRTN-RPT1", "quantity": 30, "price": 30000, "status": "done", "created_at": _now},
+])
+o, err = b.create_order(2310, 2310, "TRTN1_REPEAT30", 30)
+check("repeat: create order 30 repeat harga 25000", o is not None and o.get("price") == 25000, str(o))
+o2, err2 = b.create_order(2311, 2311, "TRTN1_BARU30XX", 30)
+check("repeat: create order 30 pertama harga 30000", o2 is not None and o2.get("price") == 30000, str(o2))
+
 # satu penerima gagal -> tetap lanjut, dihitung gagal
 reset_data()
 b.save_orders([
