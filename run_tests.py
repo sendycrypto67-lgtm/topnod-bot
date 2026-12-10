@@ -912,6 +912,21 @@ check("bc terkirim ke semua kontak", all(any(t == "Layanan buka lagi ya!" for t 
 check("bc duplikat sekali", sum(1 for (c, t) in SENT if c == 2210 and t == "Layanan buka lagi ya!") == 1)
 check("bc admin tidak ikut", not any(t == "Layanan buka lagi ya!" for t in buyer_texts(b.ADMIN_CHAT_ID)))
 check("bc ringkasan benar", any(t == "Broadcast terkirim ke 5 orang, 0 gagal." for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+# Fitur B2: /broadcast ke SEMUA pengguna (seen_users), bukan cuma pembeli
+reset_data()
+SENT.clear()
+b.save_seen_users({"2215": {"username": "Modularbase", "first_name": "Modular", "first_seen": 1},
+                   "2216": {"username": "Candra0xyzz", "first_name": "Candra", "first_seen": 1},
+                   str(b.ADMIN_CHAT_ID): {"username": "adminsendy", "first_name": "Admin", "first_seen": 1}})
+b.save_orders([
+    {"order_id": "TN-20261209-001", "buyer_chat_id": 2210, "referral_code": "TRTN-BC1", "quantity": 10, "price": 10000, "status": "done", "created_at": _now},
+])
+b.handle_message({"chat": {"id": b.ADMIN_CHAT_ID}, "from": {"id": b.ADMIN_CHAT_ID}, "text": "/broadcast Layanan buka lagi ya!"})
+check("bc seen-only ikut dapat", any(t == "Layanan buka lagi ya!" for t in buyer_texts(2215)), str(SENT))
+check("bc seen-only kedua ikut dapat", any(t == "Layanan buka lagi ya!" for t in buyer_texts(2216)), str(SENT))
+check("bc pembeli tetap dapat", any(t == "Layanan buka lagi ya!" for t in buyer_texts(2210)), str(SENT))
+check("bc ringkasan semua pengguna", any(t == "Broadcast terkirim ke 3 orang, 0 gagal." for t in buyer_texts(b.ADMIN_CHAT_ID)), str(buyer_texts(b.ADMIN_CHAT_ID)))
+
 # satu penerima gagal -> tetap lanjut, dihitung gagal
 reset_data()
 b.save_orders([
